@@ -14,14 +14,32 @@ spring:
   jpa:
     hibernate:
       ddl-auto: update
-    show-sql: true
+    # System.out으로 직접 출력해 로그 레벨로 끌 수 없으므로 사용하지 않는다. (SQL 로그는 logging.level에서 켠다)
+    show-sql: false
     properties:
       hibernate:
         format_sql: true
+        
   data:
     redis:
       host: localhost
       port: 6379
+
+  rabbitmq:
+    host: localhost
+    port: 5672
+    username: guest
+    password: guest
+    listener:
+      simple:
+        acknowledge-mode: auto # 기본값. 정상 종료면 ack, 예외면 돌려보낸다.
+        prefetch: 250 # 기본값. 한 컨슈머가 ack 없이 받아둘 수 있는 최대 개수
+        retry:
+          enabled: true
+          max-retries: 2 # 첫 시도 + 재시도 2번 = 총 3번
+          initial-interval: 1000ms # 첫 재시도까지 1초
+          multiplier: 2 # 다음 재시도는 2초
+          max-interval: 10000ms # 아무리 늘어나도 10초까지
 
 management:
   server:
@@ -51,8 +69,9 @@ logging:
   pattern:
     # 로그 레벨 옆에 MDC 값(requestId, memberId)을 표시한다.
     level: "%5p [%X{requestId:-}] [%X{memberId:-}]"
-  level:
-    org.hibernate.sql: debug
+  # SQL을 확인할 때만 주석을 해제한다. 켜두면 OutboxRelay 폴링 쿼리가 1초마다 찍힌다.
+  # level:
+  #   org.hibernate.SQL: debug
 
 payment:
   toss:
@@ -60,3 +79,4 @@ payment:
     test_secret_api_key: ${TOSS_SECRET_KEY}
     success_url: "${APP_BASE_URL:http://localhost:8080}/api/v1/payments/toss/success"
     failure_url: "${APP_BASE_URL:http://localhost:8080}/api/v1/payments/toss/fail"
+

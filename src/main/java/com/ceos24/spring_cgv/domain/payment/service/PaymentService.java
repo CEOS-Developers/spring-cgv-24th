@@ -34,11 +34,15 @@ import com.ceos24.spring_cgv.domain.reservation.dto.ReservationSeatCommand;
 import com.ceos24.spring_cgv.domain.reservation.entity.Reservation;
 import com.ceos24.spring_cgv.domain.reservation.entity.ReservationSeat;
 import com.ceos24.spring_cgv.domain.reservation.repository.ReservationSeatRepository;
+import com.ceos24.spring_cgv.domain.reservation.event.OrderEvent;
 import com.ceos24.spring_cgv.domain.reservation.service.ReservationService;
+import com.ceos24.spring_cgv.global.outbox.OutboxEvent;
+import com.ceos24.spring_cgv.global.outbox.OutboxEventRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -63,6 +67,8 @@ public class PaymentService {
     private final ReservationService reservationService;
     private final PaymentCancelRecorder paymentCancelRecorder;
     private final PaymentConfirmRecorder paymentConfirmRecorder;
+    private final OutboxEventRepository outboxEventRepository;
+    private final JsonMapper jsonMapper;
 
     // 주문 번호 접두어.
     private static final String ORDER_ID_PREFIX = "cgv_";
@@ -189,6 +195,10 @@ public class PaymentService {
 
         // 좌석이 reservation_seat에 확정됐으므로 선점은 더 이상 필요 없다.
         seatHoldRepository.release(payment.getScreening().getId(), toSeatPositions(paymentSeats));
+
+        // 같은 트랜잭션에서 저장하므로 결제가 롤백되면 이 메시지도 함께 사라진다.
+        outboxEventRepository.save(new OutboxEvent("order.completed",
+                jsonMapper.writeValueAsString(new OrderEvent(orderId, payment.getMember().getId()))));
 
         log.info("[결제 승인 완료] orderId={}, reservationId={}, amount={}",
                 orderId, reservation.getId(), payment.getTotalAmount());
