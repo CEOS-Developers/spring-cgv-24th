@@ -4372,6 +4372,7 @@ EXPLAIN ANALYZE [SQL문]
 
 <details>
 <summary>트랜잭션 분리하기 & 캐시·인덱스·쿼리 개선하기</summary>
+
 ## 트랜잭션 개선하기
 
 트랜잭션을 분리하는 이유는 크게 두 가지이다.
@@ -4829,3 +4830,1558 @@ SELECT id FROM reservation_seat WHERE active_seat_key IN ('1:3:5', '1:3:6') LIMI
 | 가져오는 컬럼 | 전체 | id만 |
 </details>
 
+## 8주차 비동기 처리
+<details>
+<summary>Redis</summary>
+
+## 1. `@Async`만으로 부족한 이유
+
+`@Async`를 이용해 비동기로 처리한다면, 다른 스레드에 맡기니 주문 응답은 빨라질 것이다.
+
+하지만 실제 서비스에서는 다음 문제가 생긴다.
+
+- 작업은 서버의 메모리(스레드 풀 대기열)에만 있다. → 서버가 죽으면 사라진다.
+- 같은 애플리케이션 안에서만 존재한다. → 다른 서버로 넘길 수 없다.
+- 요청을 받은 서버가 처리한다. → 놀고 있는 서버에 나눠줄 수 없다.
+- 예외가 로그로 남고 끝난다. → 재시도, DLQ(`Dead Letter Queue`)를 직접 만들어야 한다.
+- 메모리 대기열에 계속 쌓이거나, 꽉 차면 작업을 거절한다.
+
+→ 즉, `@Async`는 **일을 다른 스레드에 맡기는 것**이다. 맡긴 일은 그 서버의 메모리 안에만 있다.
+
+## 2. 메시지브로커의 도입
+
+```mermaid
+flowchart LR
+    O[주문 서버] -- "메시지 맡기기" --> B[(메시지를 맡아주는 곳)]
+    B --> N[알림 서버]
+    B --> P[포인트 서버]
+    B --> C[쿠폰 서버]
+```
+
+주문 서버는 “주문이 완료됐다”는 메시지를 서버 밖의 저장소에 맡기고 끝낸다.
+
+받는 쪽은 각자 꺼내어 처리한다.
+
+## 3. Redis Pub/Sub
+
+Publisher가 받는 쪽을 직접 지정하지 않고 채널에 메시지를 발행하면,
+
+그 채널을 구독 중인 모든 Subsciber에게 메시지가 전달되는 메시징 방식
+
+!image.png
+
+- **Publisher**: 채널 이름을 통해 메시지를 보낸다. 누가 받는지는 모른다.
+- **Channel**: 메시지가 지나가는 통로. 미리 만들 필요 없이 이름만 정하면 된다.
+- **Subscriber**: 채널을 구독하고 있다가 메시지를 받는다.
+
+**특징**
+
+1. 보내는 쪽과 받는 쪽이 서로를 모른다. (주문 서버는 알림 서버의 주소를 몰라도 된다.)
+2. 채널을 구독 중인 모든 구독자에게 전달된다. (1:N)
+3. Redis는 메시지를 저장하지 않는다. 전달하고 끝이다.
+
+**기본 명령어**
+
+| PUBLISH order.completed “orderId:42” | 메시지 발행. 반환값은 메시지를 받은 구독자 수 |
+| --- | --- |
+| SUBSCRIBE order.completed | 채널 구독 |
+| PSUBSCRIBE order.* | 패턴으로 구독. `order.completed`, `order.canceled`를 모두 받는다. |
+| UNSUBSCRIBE / PUBSUBSRIBE | 구독 해제 |
+
+**Redis Pub/Sub은 내부적으로 어떻게 동작할까?**
+
+Redis는 채널을 `Map<channel명, Set<Client>>` 형태로 보관한다.
+
+이 `Client` 객체는 소켓으로 실제 tcp로 연결된 객체들을 추적한다.
+
+!image.png
+
+`SUBSCRIBE` 요청이 오면 채널맵의 집합에 Client 객체를 추가한다. 채널은 미리 만들어 두는 개념이 아니라, 첫 구독자가 생기는 순간 Map에 키가 생긴다.
+
+`UNSUBSCRIBE` 요청이 오면, 채널맵에서 Client 객체를 삭제한다. Set이 비면 채널 키 자체도 Map에서 삭제한다.
+
+구독자가 0명인 채널은 존재하지 않는다. (`PUBSUB CHANNELS`에 안보인다.)
+
+`PUBLISH` 요청이 오면 해당 채널을 구독하고 있는 Client 집합을 순회하며 전파(`버퍼에 쓰기`)한다.
+
+- 구독자가 없으면 메시지가 아무 데도 가지 않고 0을 돌려준다.
+- 구독자가 느리면 출력 버퍼에 메시지가 쌓이고, 한도를 넘으면 연결이 끊긴다.
+
+### 실습
+
+**구독 중일 때 발행하기**
+
+```sql
+// 구독 (터미널1)
+127.0.0.1:6379> SUBSCRIBE order.completed
+1) "subscribe"
+2) "order.completed"
+3) (integer) 1
+```
+
+```sql
+// 발행 (터미널2)
+127.0.0.1:6379> PUBLISH order.completed "orderId:42"
+(integer) 1
+```
+
+```sql
+// 터미널 1에 메시지가 도착한다.
+1) "message"
+2) "order.completed"
+3) "orderId:42"
+```
+
+**구독자가 없을 때 발행하기**
+
+```sql
+127.0.0.1:6379> PUBLISH order.completed "orderId:43"
+(integer) 0
+```
+
+- 받은 구독자가 0명이다. (터미널 1에서 다시 접속해서 구독해도 `orderId:43`은 오지 않는다.
+
+**구독자가 2명일 때 발행하기**
+
+```sql
+127.0.0.1:6379> PUBLISH order.completed "orderId:44"
+(integer) 2
+```
+
+- 두 터미널 모두 같은 메시지를 받는다.
+
+### 한계
+
+Redis Pub/Sub은 `at-most-once`(한 번 가거나, 아예 안간다)
+
+주문 완료 → 알림 발송 경우를 생각해볼때,
+
+```mermaid
+flowchart LR
+    P[주문 서버<br/>Publisher] -- PUBLISH --> C((order.completed<br/>채널))
+    C -- 전달 --> S1[알림 서버<br/>Subscriber]
+    C -- 전달 --> S2[포인트 서버<br/>Subscriber]
+```
+
+1. 알림 서버가 배포 중이라 잠깐 꺼져있었다면?
+
+   → 그동안 들어온 주문의 알림은 영영 안 간다. (`PUBLISH` 결과 `0`이기 때문)
+
+2. 알림 발송 중 예외가 터졌다면?
+
+   → ack가 없어서 같은 메시지를 다시 받을 방법이 없다.
+
+3. 알림 서버를 3대로 늘렸다면?
+
+   → 3대가 모두 받아서 알림이 3번 나간다.
+
+4. 알림 서버가 느려서 메시지가 밀린다면?
+
+   → 버퍼가 한도를 넘으면 Redis가 연결을 끊고, 쌓여 있던 메시지도 사라진다.
+
+
+### 정리
+
+**사용할 상황 →** 모든 서버가 받아야 하고, 조금 유실되어도 괜찮을 때 쓴다.
+
+ex) 채팅 메시지, 로컬 캐시 무효화 알림
+
+주문 완료 후 알림 발송 → 유실되거나 여러 번 발송될 수 있기에 부적합
+
+결제 완료 후 포인트 적립 → 딱 한 번, 확실하게 처리되어야 하기에 부적합
+
+**→ 결국 Redis Pub/Sub은 메시지 큐가 아니라 방송이다.**
+
+- 틀어놓은 사람만 듣는다.
+- 놓치면 끝이다.
+- 듣는 사람 모두가 같은 걸 듣는다.
+
+## 4. Redis List
+
+문자열을 넣은 순서대로 저장하는 연결 리스트이다.
+
+양 끝에 넣고 빼는 연산이 O(1)이라 큐로 쓰기 좋다.
+
+| Pub/Sub의 한계 | List에서는? |
+| --- | --- |
+| 받는 쪽이 없으면 메시지가 사라진다. | 꺼내갈 때까지 리스트에 남아있다. |
+| 구독자 모두가 받는다. | 먼저 꺼낸 한 명만 가져간다. |
+
+**구조**
+
+```mermaid
+flowchart LR
+    P[주문 서버<br/>Producer] -- LPUSH --> Q[(queue:notification<br/>List)]
+    Q -- BRPOP --> C1[알림 서버 1<br/>Consumer]
+    Q -. BRPOP 대기 .-> C2[알림 서버 2<br/>Consumer]
+```
+
+- **Producer**: 리스트의 왼쪽에 메시지를 넣는다. (`LPUSH`)
+- **Consumer**: 리스트의 오른쪽에서 메시지를 꺼낸다. (`RPOP`, `BRPOP`)
+
+**핵심 특징**
+
+1. 메시지를 저장한다. → 컨슈머가 없어도 꺼내갈 때까지 남아있다.
+2. 한 메시지는 한 명만 가져간다. 서버를 늘리면 일을 나눠서 처리한다. (1:1)
+3. 소비자가 직접 꺼내간다. (pull)
+4. 꺼내는 순간 리스트에서 사라진다.
+
+**기본 명령어**
+
+| 명령어 | 설명 |
+| --- | --- |
+| `LPUSH queue:notification "orderId:42"` | 왼쪽에 넣기. 반환값은 넣은 뒤의 리스트 길이 |
+| `RPOP queue:notification` | 오른쪽에서 꺼내기. 버이 있으면 nil |
+| `BRPOP queue:notification 5` | 꺼내되, 비어 있으면 최대 5초 기다리기. `0`이면 올 때까지 계속 기다린다. |
+| `BRPOP queue:high queue:low 5` | 여러 리스트를 왼쪽 키부터 확인한다. 우선순위 큐로 쓸 수 있다. |
+| `LRANGE key 0 -1` | 전체 조회 (꺼내지 않고 보기만) |
+| `LMOVE src dst RIGHT LEFT` | `src`의 오른쪽에서 꺼내 `dst`의 왼쪽에 넣기.
+꺼내기와 넣기가 원자적으로 일어난다. |
+- BRPOP을 사용하는 이유
+
+  `RPOP`은 리스트가 비어있으면 바로 `(nil)`을 돌려준다.
+
+  그래서 메시지가 올 때까지 계속 물어봐야 한다. → 폴링
+
+  `BRPOP`은 Redis가 연결을 붙잡고 기다리다가 메시지가 들어오는 즉시 돌려줘서, 쓸데 없는 요청 없이 바로 받을 수 있다.
+
+
+### 실습
+
+**받는 쪽이 없어도 메시지가 남아 있다**
+
+```mermaid
+127.0.0.1:6379> LPUSH queue:notification "orderId:42"
+(integer) 1
+127.0.0.1:6379> LPUSH queue:notification "orderId:43"
+(integer) 2
+127.0.0.1:6379> LRANGE queue:notification 0 -1
+1) "orderId:43"
+2) "orderId:42"
+```
+
+Pub/Sub에서는 구독자가 0명이면 메시지가 사라진다.
+
+List는 꺼내갈 사람이 없어도 그대로 남아있다.
+
+**먼저 넣은 것부터 꺼낸다. (FIFO)**
+
+```mermaid
+127.0.0.1:6379> RPOP queue:notification
+"orderId:42"
+127.0.0.1:6379> RPOP queue:notification
+"orderId:43"
+127.0.0.1:6379> RPOP queue:notification
+(nil)
+```
+
+**비어 있으면 기다린다. (BRPOP)**
+
+```java
+// 터미널1 (소비자): 리스트가 비어 있어서 그대로 멈춰 기다린다.
+127.0.0.1:6379> BRPOP queue:notification 0
+```
+
+```java
+// 터미널2 (생산자): 리스트에 메세지를 넣는다.
+127.0.0.1:6379> LPUSH queue:notification "orderId:44"
+(integer) 1
+```
+
+```java
+// 터미널1이 바로 깨어나 메시지를 받는다.
+1) "queue:notification" // 어느 리스트에서 꺼냈는지
+2) "orderId:44"
+(5.32s) // 기다린 시간
+```
+
+**소비자가 2명이면 한 명만 받는다.**
+
+```java
+// 터미널 1과 터미널 3에서 차례로 BRPOP queue:notification 0을 실행하고,
+// 터미널2에 아래 명령을 수행하면
+127.0.0.1:6379> LPUSH queue:notification "orderId:45"
+(integer) 1
+127.0.0.1:6379> LPUSH queue:notification "orderId:46"
+(integer) 1
+```
+
+- `orderId:45`는 기다린 터미널1만 받고, `orderId:46`은 터미널 3만 받는다.
+
+**꺼낸 뒤 서버가 죽으면? → BLMOVE로 ‘처리 중’ 리스트에 옮겨두기**
+
+`RPOP`과 `BRPOP`은 꺼내는 순간 메시지가 리스트에서 사라진다.
+
+알림을 보내기 전에 서버가 죽으면 그 메시지는 Redis에도, 서버에도 없다.
+
+그래서, 꺼낼 때 바로 비우지 않고 **처리 중 리스트**로 옮겨둔다. 처리가 끝나면 그때 지운다.
+
+```mermaid
+flowchart LR
+    Q[(queue:notification)] -- "① BLMOVE (꺼내면서 옮기기)" --> PR[(queue:notification:processing)]
+    PR -- "② 처리 완료 → LREM (삭제)" --> D((끝))
+    PR -. "③ 처리 중 죽으면 남아 있음 → 다시 큐로" .-> Q
+```
+
+1. `BLMOVE`로 메시지를 꺼내면서 동시에 처리 중 리스트에 넣는다.
+
+   꺼내기와 넣기가 원자적으로 일어나서, 그 사이에 죽어도 메시지가 사라지지 않는다.
+
+2. 처리가 끝나면 `LREM`으로 처리 중 리스트에서 지운다.
+
+   이게 처리 완료를 알리는 `ack` 역할이다.
+
+3. 처리 중에 죽으면 메시지가 처리 중 리스트에 남아 있어서, 나중에 다시 큐로 돌려놓을 수 있다.
+
+### 한계
+
+1. 알림 서버가 메시지를 꺼내고 처리하다 죽었다면?
+
+   → `BRPOP`이면 메시지가 사라진다. `BLMOVE`로 막을 수 있지만 복구 로직은 직접 만들어야 한다.
+
+2. 알림 발송이 계속 실패한다면?
+
+   → 재시도 횟수 관리, DLQ를 직접 만들어야 한다.
+
+3. 포인트 서버도 주문 완료를 알아야 한다면?
+
+   → 한 메시지는 한 명만 가져가서, 서비스마다 큐를 따로 만들어야 한다.
+
+4. 지난 메시지를 다시 처리하고 싶다면?
+
+   → 꺼내면 사라져서 다시 읽을 수 없다.
+
+5. 소비가 생산을 못 따라간다면?
+
+   → 메시지가 Redis 메모리에 계속 쌓인다.
+
+
+### 정리
+
+**사용 상황 →** 여러 서버가 작업을 나눠 처리하고, 가끔 실패해도 다시 시도할 수 있는 간단한 작업 큐에 쓴다.
+
+ex) 회원가입 환경 메일 발송 (한 명만 처리하면 되고, 유실되어도 치명적이지 않다.)
+
+ex) 업로드 이미지 썸네일 생성 (워커 여러 대가 나눠 처리)
+
+결제 완료 후 포인트 적립은 `BLMOVE` 패턴과 복구 로직까지 직접 만들어야 하기에 부적합
+
+주문 완료 이벤트를 여러 서비스가 구독하는 상황에서도 한 메시지를 한 명만 가져가기 때문에 부적합.
+
+**→ Redis List는 우체통이다.**
+
+- 넣어두면 남아있다. → 받는 사람이 없어도 꺼내갈 때까지 기다린다.
+- 꺼내간 한 명만 가져간다. → 서버를 늘리면 일을 나눠서 처리한다.
+- 꺼내면 우체통에서 사라진다. → 가져가다 일어버리면 끝이고, 다시 볼 수도 없다.
+
+## 5. Redis Stream
+
+Redis Stream은 메시지를 시간 순서대로 계속 덧붙이는 로그 형태의 자료구조이다.
+
+메시지를 저장하고, 여러 컨슈머 그룹이 각자 읽고, 처리 완료(ack)를 추적하는 기능까지 들어있다.
+
+| List의 한계 | Stream에서는? |
+| --- | --- |
+| 꺼내는 순간 사라져서, 처리 중 서버가 죽으면 메시지도 사라진다. | 읽어도 지워지지 않는다. ack전까지 기록이 남고, 다른 서버가 이어받을 수 있다. |
+| ack, 재시도, 장애 복구를 `BLMOVE` 패턴으로 직접 만들어야 한다. | PEL, 전달 횟수 기능으로 들어있다. |
+| 한 메시지를 한 명만 가져가서, 서비스마다 큐를 따로 만들어야 한다. | 컨슈머 그룹: 그룹끼리는 모두 받고, 그룹 안에서는 나눠 받는다. |
+| 꺼내면 사라져서 지난 메시지를 다시 처리할 수 없다. | 로그로 남아서 다시 읽을 수 있다. |
+
+> 즉, Pub/Sub처럼 여러 곳이 같은 메시지를 받으면서, List처럼 일을 나눠 처리하는 것을 한 번에 할 수 있다.
+>
+
+**구조**
+
+```mermaid
+flowchart LR
+    P[주문 서버<br/>Producer] -- XADD --> S[(stream:order)]
+    S --> G1{{그룹 notification}}
+    S --> G2{{그룹 point}}
+    G1 -- 메시지 1 --> C1[알림 서버 1]
+    G1 -- 메시지 2 --> C2[알림 서버 2]
+    G2 -- "메시지 1, 2" --> C3[포인트 서버]
+```
+
+Stream 안에는 메시지가 ID 순서대로 쌓인다.
+
+```mermaid
+ID                 필드
+1795600000000-0    orderId=42    ← 가장 오래된 메시지
+1795600000001-0    orderId=43
+1795600000002-0    orderId=44    ← XADD는 항상 맨 뒤에 덧붙인다
+```
+
+- **Entry(메시지):** ID와 필드 값 쌍으로 이뤄진다.
+
+  ID는 <타임스탬프-순번> 형태이고, `XADD`할 때 *를 주면 Redis가 알아서 만들어준다.
+
+  ID는 항상 커지기만 해서 “어디까지 읽었는지”를 ID 하나로 표시할 수 있다.
+
+- **Consumer Group**: 같은 Stream을 읽는 독립적인 그룹.
+
+  그룹마다 “어디까지 나눠줬는지”를 따로 기억한다.
+
+- **Consumer**: 그룹 안의 개별 서버
+
+  그룹 안에서는 메시지 하나를 한 컨슈머만 받는다.
+
+- **PEL(Pending Entries List):** 컨슈머에게 줬지만 아직 ack를 받지 못한 메시지 목록
+
+  누가 받았는지, 받은 지 얼마나 지나는지, 몇 번 전달됐는지를 기록한다.
+
+
+**핵심 특징**
+
+1. 메시지를 저장한다. → 받는 쪽이 없어도 남아있고, ack를 해도 지워지지 않는다.
+2. 그룹끼리는 모두 받는다. → 알림 그룹과 포인트 그룹이 같은 메시지를 각자 받는다.
+3. 그룹 안에서는 나눠 받는다. → 알림 서버를 3대로 늘리면 일을 나눠 처리한다.
+4. ack 전까지 PEL에 남는다 → 처리하다 죽어도 다른 컨슈머가 이어받을 수 있다.
+5. 지난 메시지를 다시 읽을 수 있다. → 새 그룹을 만들면 처음부터 읽을 수도 있다.
+
+**기본 명령어**
+
+| 명령어 | 설명 |
+| --- | --- |
+| `XADD stream:order * orderId 42` | 메시지 추가. `*`는 ID 자동 생성. 반환값은 생성된 ID |
+| `XLEN stream:order` | 메시지 개수 |
+| `XRANGE stream:order - +` | 처음부터 끝까지 조회 (보기만) |
+| `XGROUP CREAT stream:order notification 0 MKSTREAM` | 그룹 생성. 0은 처음부터, $는 지금 이후 메시지부터.
+`MKSTREAM`은 Stream이 없으면 같이 만든다. |
+| `XREADGROUP GROUP notification worker-1 COUNT 10 BLOCK 5000 STREAMS stream:order >` | 그룹으로 읽기. 없으면 최대 5초 기다린다. |
+| `XACK stream:order notification <ID>` | 처리 완료 표시. PEL에서 지운다. |
+| `XPENDING stream:order notification` | ack 안 된 메시지 현황 |
+
+**Stream은 내부적으로 어떻게 동작할까?**
+
+Pub/Sub은 채널별 구독자 Set,
+
+List는 메시지와 기다리는 클라이언트 줄만 들고 있었다.
+
+누가 무엇을 받아 갔는지는 아무도 기억하지 않는다.
+
+Stream은 **무엇을 보냈는지(메시지 로그)와 누가 무엇을 받았는지(그룹별 상태)**를 함께 들고 있다.
+
+```mermaid
+stream:order
+├─ 메시지 로그: [42] [43] [44] ...      ← ID 순서대로 저장
+├─ 그룹 notification
+│   ├─ last-delivered-id: 43            ← 여기까지 나눠줬다
+│   └─ PEL: { 43 → worker-2, 전달 1회 }  ← 줬지만 아직 ack 안 됨
+└─ 그룹 point
+    ├─ last-delivered-id: 44
+    └─ PEL: { }
+```
+
+- `XREADGROUP ... >`: last-delivered-id 다음 메시지를 컨슈머에게 주고, last-delivered-id를 앞으로 옮기고, PEL에 기록한다.
+- `XACK`: PEL에서 지운다. 메시지 로그에서는 지워지지 않는다.
+- `XAUTOCLAIM`: PEL에 너무 오래 머문 메시지의 주인을 다른 컨슈머로 바꾸고, 전달 횟수를 1 올린다.
+
+그룹마다 `last-delivered-id`와 `PEL`을 따로 가지기 때문에, 두 그룹이 서로 영향을 주지 않고 같은 Stream을 읽을 수 있다.
+
+### 실습
+
+**메시지가 저장된다.**
+
+```java
+127.0.0.1:6379> XADD stream:order * orderId 42
+"1795600000000-0"
+127.0.0.1:6379> XADD stream:order * orderId 43
+"1795600000001-0"
+127.0.0.1:6379> XRANGE stream:order - +
+1) 1) "1795600000000-0"
+   2) 1) "orderId"
+      2) "42"
+2) 1) "1795600000001-0"
+   2) 1) "orderId"
+      2) "43"
+```
+
+**그룹끼리는 모두 받고, 그룹 안에서는 나눠 받는다.**
+
+```java
+// 알림 그룹과 포인트 그룹을 만든다. 0으로 만들었으니 이미 들어있는 메시지부터 읽는다.
+127.0.0.1:6379> XGROUP CREATE stream:order notification 0
+OK
+127.0.0.1:6379> XGROUP CREATE stream:order point 0
+OK
+```
+
+알림 그룹의 worker-1과 worker-2가 하나씩 읽는다.
+
+```java
+// worker-1은 42를, worker-2는 43을 받았다. 같은 그룹 안에서는 나눠 받는다.
+127.0.0.1:6379> XREADGROUP GROUP notification worker-1 COUNT 1 STREAMS stream:order >
+1) 1) "stream:order"
+   2) 1) 1) "1795600000000-0"
+         2) 1) "orderId"
+            2) "42"
+127.0.0.1:6379> XREADGROUP GROUP notification worker-2 COUNT 1 STREAMS stream:order >
+1) 1) "stream:order"
+   2) 1) 1) "1795600000001-0"
+         2) 1) "orderId"
+            2) "43"
+```
+
+```java
+// 포인트 그룹이 읽는다. 포인트 그룹은 알림 그룹과 상관없이 42와 43을 모두 받는다.
+127.0.0.1:6379> XREADGROUP GROUP point worker-1 COUNT 10 STREAMS stream:order >
+1) 1) "stream:order"
+   2) 1) 1) "1795600000000-0"
+         2) 1) "orderId"
+            2) "42"
+      2) 1) "1795600000001-0"
+         2) 1) "orderId"
+            2) "43"
+```
+
+**ack 전까지 PEL에 남는다.**
+
+```java
+127.0.0.1:6379> XPENDING stream:order notification
+1) (integer) 2
+2) "1795600000000-0"
+3) "1795600000001-0"
+4) 1) 1) "worker-1"
+      2) "1"
+   2) 1) "worker-2"
+      2) "1"
+```
+
+알림 그룹에 ack 안 된 메시지가 2개 있고, worker-1과 worker-2가 하나씩 들고 있다.
+
+worker-1이 처리를 끝내고 ack한다.
+
+```java
+127.0.0.1:6379> XACK stream:order notification 1795600000000-0
+(integer) 1
+127.0.0.1:6379> XPENDING stream:order notification
+1) (integer) 1
+2) "1795600000001-0"
+3) "1795600000001-0"
+4) 1) 1) "worker-2"
+      2) "1"
+```
+
+**죽은 서버의 메시지를 다른 서버가 이어받는다.**
+
+```java
+// worker-2가 43을 받은 뒤 죽었다고 하자. 
+// ack가 영영 오지 않는다.
+// 10초 이상 지난 뒤 worker-1이 가져간다.
+127.0.0.1:6379> XAUTOCLAIM stream:order notification worker-1 10000 0-0
+1) "0-0" // PEL을 끝까지 다 훑었다는 뜻이다.
+2) 1) 1) "1795600000001-0"
+      2) 1) "orderId"
+         2) "43"
+3) (empty array) // PEL에는 있는데 Stream에서는 이미 지워진 메시지 ID 목록이다.
+```
+
+- `10000`: 10초 넘게 ack되지 않은 메시지만 가져온다.
+
+```java
+// 주인이 바뀌었는지 확인한다.
+127.0.0.1:6379> XPENDING stream:order notification - + 10
+1) 1) "1795600000001-0"
+   2) "worker-1"
+   3) (integer) 2731
+   4) (integer) 2
+```
+
+- 주인이 worker-1로 바뀌었고, `2731`(받은 지 지난 시간)은 다시 0부터 센다.
+- `2는 전달 횟수`. 이 숫자가 계속 커지는 메시지는 “계속 실패하는 메시지”라는 뜻이라, 일정 횟수를 넘으면 DLQ에 담는다. 처리가 끝났으면 ack한다.
+
+```java
+127.0.0.1:6379> XACK stream:order notification 1795600000001-0
+(integer) 1
+```
+
+**지난 메시지를 다시 읽을 수 있다.**
+
+```java
+// 모두 ack했는데도 메시지는 남아 있다.
+// List는 꺼내는 순간 사라졌지만, Stream에서는 ack는 PEL에서 지우는 것이지
+// 메시지를 지우는 게 아니다.
+127.0.0.1:6379> XLEN stream:order
+(integer) 2
+```
+
+- 나중에 쿠폰 서버가 새로 붙었다면, 그룹을 `0`부터 만들어서 지난 메시지를 처음부터 처리할 수 있다.
+
+```java
+127.0.0.1:6379> XGROUP CREATE stream:order coupon 0
+OK
+127.0.0.1:6379> XREADGROUP GROUP coupon worker-1 COUNT 10 STREAMS stream:order >
+1) 1) "stream:order"
+   2) 1) 1) "1795600000000-0"
+         2) 1) "orderId"
+            2) "42"
+      2) 1) "1795600000001-0"
+         2) 1) "orderId"
+            2) "43"
+```
+
+### 한계
+
+1. 알림은 보냈는데 ack 직전에 서버가 죽었다면?
+
+   → 다른 서버가 이어받아 한 번 더 보낸다. 중복 처리를 막는 건 직접해야 한다.
+
+2. ack를 해도 메시지가 지워지지 않는다면?
+
+   → 직접 정리하지 않으면 메모리가 계속 늘어난다.
+
+3. 이어받기, 재시도, DLQ
+
+   → PEL과 전달 횟수는 Redis가 기록해주지만, 이어받고 DLQ로 옮기는 코드는 직접 작성해야 한다.
+
+4. Redis 서버가 죽었다면?
+
+   → 메모리에 있다가 디스크에 주기적으로 저장된다.
+
+5. 메시지가 아주 많다면?
+
+   → Stream 하나는 Redis 노드 하나에 저장된다. Kafka처럼 여러 서버에 나눠 담을 수 없다.
+
+
+### 정리
+
+**사용 상황 → 이미 Redis를 쓰고 있고, 메시지가 유실되면 안되지만, 별도 메시지 브로커까지 운영하기는 부담스러울 때 쓴다.**
+
+ex) 주문 완료 후 알림 발송 → 유실 없이 처리, 서버를 늘려도 나눠서 한 번씩 처리
+
+ex) 주문 완료 이벤트를 알림, 포인트, 쿠폰 서버가 각자 처리
+
+결제 완료 후 포인트 적립 → 유실은 막지만 중복 처리될 수 있다. 멱등하게 만들면 ㄱㅊ
+
+대용량 이벤트를 며칠, 몇 주씩 보관하고 다시 처리 → 메모리 기반이라 많이, 오래 담기 어렵다 → Kafka
+
+메시지 내용에 따라 여러 큐로 복잡하게 나눠 보내기 → 라우팅 기능이 없다 → RabbitMQ
+
+**→ Redis Stream은 “팀별로 체크하는 업무 게시판”이다.**
+
+- 글은 게시판에 남는다. → 받는 쪽이 없어도 저장되고, 지난 글도 다시 볼 수 있다.
+- 팀마다 각자 읽는다. → 그룹끼리는 같은 메시지를 모두 받는다.
+- 팀 안에서는 한 명이 맡는다. → 그룹 안에서는 나눠서 처리한다.
+- 끝나면 완료 체크, 담당자가 사라지면 다른 사람이 가져간다. ACK, PEL
+- 게시판 정리는 직접 해야 한다.
+
+## Redis 비동기 3가지 비교하기
+
+|  | Pub/Sub | List | Stream |
+| --- | --- | --- | --- |
+| 비유 | 방송 (BroadCast) | 우체통 | 팀별 업무 게시판 |
+| 저장 | X | 꺼낼 때까지 | (정리는 직접) |
+| 받는 대상 | 구독자 모두 | 꺼낸 한 명 | 그룹끼리는 모두, 그룹 안에서는 한 명 |
+| 받는 쪽이 없을 때 | 사라진다 | 쌓여서 기다린다 | 남아서 기다린다 |
+| 처리 중 실패 | 사라진다 | 사라진다 (`BLMOVE`로 직접 보완) | PEL에 남아 다른 컨슈머가 이어받는다. |
+| 전달 보장 | at-most-once | at-most-once 
+(직접 보완하면 at-least-once) | at-least-once (전달 보장) |
+| 지난 메시지 다시 읽기 | X | X | O |
+| 전달 방식 | Redis가 밀어준다 (push) | 컨슈머가 꺼내간다 (pull) | pull |
+| 스프링 | `@RedisListener` | 반복문 | `StreamMessageListenerContainer` |
+
+| 이런 상황이라면 | 쓸 것 | 예시 |
+| --- | --- | --- |
+| 모든 서버가 실시간으로 받아야 하고, 놓쳐도 괜찮다 | Pub/Sub | 채팅 메시지 전파, 로컬 캐시 무효화, Redisson 분산락 해제 알림 |
+| 여러 서버가 일을 나눠 처리하면 되고,
+가끔 실패해도 다시 시도할 수 있다. | List | 회원가입 환영 메일, 이미지 썸네일 생성 |
+| 유실되면 안되고, 
+처리 중 실패도 복구해야 한다. | Stream | 주문 완료 후 알림 발송 |
+| 같은 이벤트를 여러 서비스가 각자 처리해야 한다 | Stream (서비스마다 그룹) | 주문 완료 → 알림, 포인트, 쿠폰 |
+| 메시지 내용에 따라 여러 큐로 복잡하게 나눠 보내야 한다. | RabbitMQ | 작업 종류별 라우팅 |
+| 대용량 이벤트를 오래 보관하고 다시 처리해야 한다. | Kafka | 이벤트 로그, 데이터 파이프라인 |
+
+</details>
+
+<details>
+<summary>RabbitMQ</summary>
+
+RabbitMQ는 1. 메시지를 받아 저장하고, 2. 규칙에 따라 알맞은 큐로 나눠 보내고(`라우팅`), 3. 받는 쪽이 처리를 끝냈는지(`ack`)까지 관리하는 메시지 브로커이다.
+
+| Redis Stream 한계 | RabbitMQ에서는? |
+| --- | --- |
+| 죽은 서버의 메시지 이어받기, 재시도, DLQ를 직접 구현해야 한다. | 컨슈머가 죽으면 브로커가 메시지를 다시 큐에 넣는다. DLQ는 간편하게 사용 가능하다. |
+| 라우팅 기능이 없다. | Exchange가 메시지의 주소(`routing key`)를 보고 큐를 골라준다. |
+| 메모리 기반이라 Redis가 죽으면 최근 메시지가 사라질 수 있다. | 디스크에 저장하고, `quorum queue`로 여러 서버에 복제할 수 있다. |
+| 스프링에서 컨테이너와 그룹 생성을 직접 등록해야 한다. | `@RabbitListener` 한 줄. Exchange, 큐, 연결 규칙도 자동으로 만들어진다. |
+
+**→ 즉, Redis Stream에서 직접 만들었던 안전장치를 브로커가 기본 기능으로 제공하고, 라우팅 기능이 더해진 것이다.**
+
+## **구조**
+
+```mermaid
+flowchart LR
+    P[주문 서버<br/>Producer] -- "routing key:<br/>order.completed" --> X{{order.exchange<br/>topic}}
+    X -- "order.*" --> Q1[(notification.queue)]
+    X -- "order.completed" --> Q2[(point.queue)]
+    Q1 --> C1[알림 서버 1]
+    Q1 --> C2[알림 서버 2]
+    Q2 --> C3[포인트 서버]
+```
+
+메시지는 **Producer → Exchange → (Binding) → Queue → Consumer** 순서로 흐른다.
+
+- **Producer**: 메시지를 보내는 쪽. 큐가 아니라 `Exchange`에 보낸다. 이때 메시지에 `routing key`를 붙인다.
+- **Routing Key**: 메시지에 붙는 주소. `order.completed`처럼 점으로 단어를 구분해서 쓰는 경우가 많다.
+- **Exchange**: 메시지를 받아서 어느 큐로 보낼 지 정하는 곳. 메시지를 저장하지 않고, 규칙대로 나눠 보내기만 한다.
+- **Binding**: Exchange와 큐를 잇는 규칙.
+
+  `order.*` 주소를 가진 메시지는 `notification.queue`로 처럼 정한다.
+
+  이때 Binding에 적는 `order.*`를 binding key라고 한다.
+
+- **Queue**: 메시지가 저장되는 곳. 컨슈머가 가져갈 때까지 기다린다.
+- **Consumer**: 큐를 구독하고 있다가 메시지를 받아 처리하는 쪽
+
+**특징**
+
+1. Producer는 Exchange에만 보낸다. 어느 큐로 갈지는 브로커가 Binding 규칙을 보고 정한다.
+2. 메시지는 큐에 저장된다. 받는 쪽이 없어도 쌓여서 기다린다.
+3. 서비스마다 큐를 하나씩 두면, 같은 메시지를 서비스마다 각자 받는다.
+4. 큐 하나에 컨슈머를 여러 개 붙이면 나눠 받는다. 알림 서버를 3대로 늘리면 일을 나눠 처리한다.
+5. 컨슈머가 ack를 보내야 큐에서 지워진다. ack 전에 컨슈머가 죽으면 브로커가 다시 큐에 넣는다.
+6. 브로커가 컨슈머에게 밀어준다(push). Stream처럼 컨슈머가 반복해서 가져가는 pull 방식이 아니다.
+
+## Exchange 종류
+
+Exchange는 `어떤 규칙으로 큐를 고를지`에 따라 4가지가 있다.
+
+### 1. Direct
+
+routing key가 binding key와 `정확히 같은` 큐로 메세지 전달
+
+!image.png
+
+`rabbit` → rabbit 큐
+
+`dog` → 해당 큐가 없어서 버려짐
+
+ex) `email` → 이메일 큐, `sms` → sms 큐
+
+### 2. Topic
+
+routing key를 패턴으로 비교해서 맞는 큐로 메시지 전달
+
+!image.png
+
+`animal.rabbit`은 `animal.turtle` 패턴과 일치하지 않아 전달되지 않는다.
+
+!image.png
+
+`animal.rabbit`, `animal.*`, `#`(0개 이상 단어)는 모두 `anmial.rabbit`과 일치해 전달된다.
+
+ex) `order.*` → 알림 큐, `order.completed` → 포인트 큐
+
+### 3. Headers
+
+routing key 대신 메시지 헤더 값으로 메시지 전달
+
+!image.png
+
+`Queue 1` → `all`: rabbit/turtle 모두 일치해 전달
+
+`Queue 2` → `all`: rabbit은 일치하지만 turtle이 일치하지 않아 전달 x
+
+`Queue 3` → `any`: rabbit이 일치해 전달
+
+| key | value | 설정 |
+| --- | --- | --- |
+| x-match | `all` | Binding에 적은 조건이 모두 메시지 헤더에 있으면 전달 |
+| x-match | `any` | Binding에 적은 조건 중 하나라도 메시지 헤더에 있으면 전달 |
+
+ex) 헤더가 `region-kr`인 메시지만
+
+### 4. Fanout
+
+routing key를 무시하고 연결된 모든 큐로 메시지 전달
+
+!image.png
+
+fanout은 저장되는 Pub/Sub이다.
+
+ex) 주문 완료 → 알림, 포인트, 쿠폰 큐 모두
+
+## Topic
+
+가장 많이 사용하는 것은 `topic`이다.
+
+- `*`: 단어 정확히 1개
+- `#`: 단어 0개 이상
+
+```mermaid
+flowchart LR
+    X{{order.exchange<br/>topic}}
+    X -- "order.*" --> Q1[(notification.queue)]
+    X -- "order.completed" --> Q2[(point.queue)]
+```
+
+| routing key | 도착하는 큐 |
+| --- | --- |
+| `order.completed` | notification.queue, point.queue |
+| `order.canceled` | notification.queue |
+| `payment.completed` | 없음 → 버려진다. |
+
+## 메시지를 지키는 장치
+
+메시지가 Producer에서 Consumer까지 가는 동안 사라질 수 있는 지점은 총 5군데이다.
+
+RabbitMQ는 지점마다 막는 장치가 있다.
+
+```mermaid
+flowchart LR
+    P[Producer] -->|"① 보내기"| X{{Exchange}}
+    X -->|"② 라우팅"| Q[("Queue<br/>③ 저장")]
+    Q -->|"④ 받기"| C[Consumer]
+    Q -.->|"⑤ 계속 실패"| D[(DLQ)]
+```
+
+| 지점 | 무엇이 잘못될 수 있나 | 막는 장치 |
+| --- | --- | --- |
+|   1. 보내기 | 네트워크 문제로 브로커에 도착하지 못했는데, Producer는 모른다. | Publisher Confirm |
+| 2. 라우팅 | 맞는 큐가 없어서 조용히 버려진다. | mandatory, Alternate Exchange |
+| 3. 저장 | 브로커가 재시작되거나 서버가 죽는다. | durable 큐, persistent 메시지, quorum queue |
+| 4. 받기 | 처리하다 컨슈머가 죽는다. | ack, 자동 재전달 |
+| 5. 계속 실패 | 같은 메시지가 계속 실패해서 무한 반복된다. | 재시도 횟수 제한 + DLX |
+
+### 1. Producer → Exchange 사이 에러
+
+`convertAndSend()`는 메시지를 네트워크로 내보내고 끝난다. → 브로커가 정말 받았는지는 모른다.
+
+`Publisher Confirm`을 켜면 브로커가 메시지마다 “받았다(ack)” 또는 “못 받았다(nack)”를 회신한다.
+
+- 메시지가 durable 큐로 가는 경우 → 디스크에 쓴 뒤에 ack가 온다.
+- quorum queue로 가는 경우 → 과반수의 복제본이 받은 뒤에 ack가 온다.
+- nack가 오거나 회신이 안오면, Producer가 다시 보내거나 실패를 기록한다.
+
+### 2. Exchange → Queue 사이 에러
+
+맞는 큐가 없는 메시지는 조용히 버려진다.
+
+게다가 Publisher Confirm을 켜도 ack가 온다.
+
+브로커 입장에서는 “받아서 규칙대로 처리했다(보낼 큐가 없었을 뿐)”이기 때문에.
+
+막는 방법은 두 가지이다.
+
+1. mandatory 플래그: 라우팅에 실패하면 메시지를 Producer에게 돌려준다.
+2. Alternate Exchange: 라우팅에 실패한 메시지를 미리 정해둔 다른 Exchange로 보낸다.
+
+**mandatory 설정하기**
+
+```yaml
+spring:
+  rabbitmq:
+    publisher-returns: true   # 돌려받은 메시지를 받을 수 있게 한다
+    template:
+      mandatory: true         # 보낼 때 mandatory 플래그를 붙인다
+```
+
+켜기만 하면 안되고, 돌아온 메시지를 받아서 처리할 `ReturnsCallback`도 등록해야 한다.
+
+```yaml
+template.setReturnsCallback(returned ->
+        log.error("라우팅 실패: routingKey={}, reply={}",
+                returned.getRoutingKey(), returned.getReplyText()));
+```
+
+### 3. Queue 저장 사이 에러
+
+브로커가 재시작되어도 메시지가 남으려면 두 가지 모두 필요하다.
+
+1. durable큐: 큐 자체가 재시작 후에도 남는다.
+2. persistent 메시지: 브로커가 재시작되어도 메시지를 남긴다.
+
+스프링은 위 둘 다 켜져있다.
+
+`Queue`, `Exchange`는 durable이고, `RabbitTemplate`으로 보내는 메시지는 persistent다.
+
+**quorum queue**
+
+RabbitMQ 서버 한 대가 통째로 죽는 상황까지 대비하려면 큐를 여러 서버에 복제해야 한다.
+
+이때 쓰는 게 quorum queue다.
+
+### 4. Queue → Consumer 사이 에러
+
+컨슈머가 죽으면 브로커가 알아서 되돌린다.
+
+!image.png
+
+ack 전에 컨슈머의 연결이 끊기면, 브로커가 그 컨슈머가 들고 있던 메시지를 자동으로 다시 큐에 넣는다.
+
+다시 전달되는 메시지에는 `redelivered = true` 표시가 붙는다.
+
+### 5. 계속 실패하면 → DLX (Dead Letter Exchange)
+
+알림 서버가 어떤 메시지만 계속 처리하지 못한다면, 따로 빼두는 곳이 DLX이다.
+
+```mermaid
+flowchart LR
+    X{{order.exchange}} -- "order.*" --> Q[(notification.queue)]
+    Q -- "reject<br/>(다시 넣지 않음)" --> DLX{{order.dlx}}
+    DLX -- "notification" --> DLQ[(notification.dlq)]
+```
+
+DLQ로 간 메시지에는 `x-death` 헤더가 붙어서 `왜, 어느 큐에서, 몇 번 죽었는지` 알 수 있다.
+
+원인을 고친 뒤 원래 Exchange로 다시 보낸다.
+
+## 실습
+
+**RabbitMQ 실행하기**
+
+```java
+// PowerShell
+docker run -d --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:4-management
+```
+
+**의존성**
+
+```groovy
+// Spring Boot 4.2 이상
+implementation 'org.springframework.boot:spring-boot-starter-rabbitmq'
+
+// Spring Boot 4.1 이하 
+implementation 'org.springframework.boot:spring-boot-starter-amqp'
+```
+
+**application.yaml**
+
+```yaml
+spring:
+  rabbitmq:
+    host: localhost
+    port: 5672
+    username: guest
+    password: guest
+    listener:
+      simple:
+        acknowledge-mode: auto   # 기본값. 정상 종료면 ack, 예외면 돌려보낸다
+        prefetch: 250            # 기본값. 한 컨슈머가 ack 없이 받아둘 수 있는 최대 개수
+        retry:
+          enabled: true          # 기본값은 false
+          max-retries: 2         # 첫 시도 + 재시도 2번 = 총 3번 
+          initial-interval: 1s   # 첫 재시도까지 1초
+          multiplier: 2          # 다음 재시도는 2초
+          max-interval: 10s      # 아무리 늘어나도 10초까지
+```
+
+**RabbitConfig (Exchange, Queue, Binding, DLX, DLQ 선언)**
+
+```groovy
+@Configuration
+public class RabbitConfig {
+
+    public static final String EXCHANGE = "order.exchange";
+    public static final String NOTIFICATION_QUEUE = "notification.queue";
+    public static final String POINT_QUEUE = "point.queue";
+
+    public static final String DLX = "order.dlx";
+    public static final String NOTIFICATION_DLQ = "notification.dlq";
+
+    // Exchange
+    @Bean
+    public TopicExchange orderExchange() {
+        return new TopicExchange(EXCHANGE);
+    }
+
+    // Queue
+    @Bean
+    public Queue notificationQueue() {
+        return QueueBuilder.durable(NOTIFICATION_QUEUE)
+                .quorum()                              // x-queue-type: quorum
+                .deadLetterExchange(DLX)               // x-dead-letter-exchange
+                .deadLetterRoutingKey("notification")  // x-dead-letter-routing-key
+                .build();
+    }
+
+    @Bean
+    public Queue pointQueue() {
+        return QueueBuilder.durable(POINT_QUEUE)
+				        .quorum()
+				        .build();
+    }
+
+    // Binding
+    @Bean
+    public Binding notificationBinding() {
+        return BindingBuilder.bind(notificationQueue())
+				        .to(orderExchange())
+				        .with("order.*");
+    }
+
+    @Bean
+    public Binding pointBinding() {
+        return BindingBuilder.bind(pointQueue())
+				        .to(orderExchange())
+				        .with("order.completed");
+    }
+
+    // DLX, DLQ
+    @Bean
+    public DirectExchange deadLetterExchange() {
+        return new DirectExchange(DLX);
+    }
+
+    @Bean
+    public Queue notificationDlq() {
+        return QueueBuilder.durable(NOTIFICATION_DLQ)
+						     .quorum()
+						     .build();
+    }
+
+    @Bean
+    public Binding notificationDlqBinding() {
+        return BindingBuilder.bind(notificationDlq())
+				        .to(deadLetterExchange())
+				        .with("notification");
+    }
+
+    // 객체 ↔ JSON 변환
+    @Bean
+    public MessageConverter messageConverter() {
+        return new JacksonJsonMessageConverter();
+    }
+}
+```
+
+- `durable`: 브로커가 재시작되어도 큐가 남아 있게 한다.
+- `quorum`: 큐를 여러 노드에 복제하는 큐 타입을 고른다.
+- `deadLetterRoutingKey`: 실패한 메시지를 DLX로 보낼 때 어떤 라우킹 키를 붙일지 정한다.
+
+만약 routing key가 “`welcome.*`”라면 order exchange까지는 도착한 뒤에 매칭되는 큐가 없어서 버려지는 것이다. (mandatory 설정을 하면 버려지지는 않음)
+
+라우팅 키는 어느 exchange로 갈지를 정하지 않고, 발행할 때 직접 지정하는 것이다. (메시지가 어느 exchange로 갈지는 발행자가 넘긴 exchange 이름이 정한다.)
+
+**주고 받을 메시지**
+
+```groovy
+public record OrderEvent(Long orderId, Long memberId) {
+}
+```
+
+**보내기 (Producer)**
+
+```groovy
+@Service
+@RequiredArgsConstructor
+public class OrderEventProducer {
+
+    private final RabbitTemplate rabbitTemplate;
+
+    public void publish(String routingKey, OrderEvent event) {
+        // Exchange 이름 + routing key(주소) + 메시지. 어느 큐로 갈지는 모른다
+        rabbitTemplate.convertAndSend(RabbitConfig.EXCHANGE, routingKey, event);
+    }
+}
+```
+
+**받기 (Listener)**
+
+```java
+@Slf4j
+@Component
+public class NotificationListener {
+
+    @RabbitListener(queues = RabbitConfig.NOTIFICATION_QUEUE)
+    public void handle(OrderEvent event,
+                       @Header(AmqpHeaders.RECEIVED_ROUTING_KEY) String routingKey) {
+        log.info("[알림] {} 주문 {}", routingKey, event.orderId());
+
+        if (event.orderId() == 0) {
+            throw new IllegalStateException("알림 발송 실패"); // 실패 시연용
+        }
+        // 알림 발송
+    }
+    // 정상적으로 끝나면 → 스프링이 ack
+    // 예외를 던지면 → 재시도 → 그래도 실패하면 reject → order.dlx → notification.dlq
+}
+```
+
+```groovy
+@Slf4j
+@Component
+public class PointListener {
+
+    @RabbitListener(queues = RabbitConfig.POINT_QUEUE)
+    public void handle(OrderEvent event) {
+        log.info("[포인트] 주문 {} 적립", event.orderId());
+    }
+}
+```
+
+- `@Header(AmqpHeaders.RECEIVED_ROUTING_KEY)`: 메시지가 어떤 주소로 왔는지 받는다.
+
+  notification.queue에는 `order.completed`와 `order.canceled`가 모두 오니, 이 값으로 구분할 수 있다.
+
+- ack 코드가 없다. 스프링의 기본 ack 모드(`auto`)가 메서드 결과를 보고 알아서 ack하거나 돌려보낸다.
+
+## 한계
+
+1. ack하면 메시지가 지워진다.
+
+   → 지난 메시지를 다시 처리할 수 없다. 나중에 붙은 서비스는 과거 이벤트를 받을 수 없다.
+
+   → Kafka, Redis Stream은 가능
+
+2. 큐에 메시지가 오래, 많이 쌓인다.
+
+   → 큐는 “잠깐 머물다 가는 곳”. 수백만 건씩 쌓이면 메모리와 디스크 부담이 커지고 느려짐
+
+3. 아무 많은 이벤트를 빠르게 처리해야 한다.
+
+   → 서버 한 대가 처리한다. Kafka처럼 파티션으로 나눠 여러 서버에 분산하기 어렵다.
+
+4. 같은 메시지가 두 번 온다.
+
+   → ack 직전 장애, 컨슈머 타임아웃, Producer의 재전송 등으로 중복이 생긴다.
+
+   → 컨슈머는 멱등하게 만들어야한다.
+
+   메시지마다 고유 ID를 두고, 처리 기록을 DB에 유니크 키로 남겨 두 번째 처리는 걸러낸다.
+
+
+## 정리
+
+**사용 상황 →** 서비스 사이에 메시지를 확실하게 전달해야 하고, 메시지 종류에 따라 받을 곳을 나눠야 하며, 실패 처리를 브로커에 맡기고 싶을 때 쓴다.
+
+| 상황 | RabbitMQ | 이유 |
+| --- | --- | --- |
+| 주문 완료 이벤트를 알림, 포인트, 쿠폰 서버가 각자 처리 | ✅ | 서비스마다 큐를 만들어 Binding만 걸면 된다 |
+| 이벤트 종류에 따라 받는 서비스가 다르다 | ✅ | topic Exchange로 `order.*`, `order.completed`처럼 나눠 보낸다 |
+| 오래 걸리는 작업을 여러 서버가 나눠 처리 (이미지 변환, 메일 발송) | ✅ | 큐 하나에 컨슈머 여러 개 + prefetch 조절 |
+| 실패한 메시지를 모아두고 원인을 고친 뒤 다시 처리 | ✅ | DLX, `x-death` 헤더 |
+| 이미 Redis만 있고, 간단한 비동기 작업 하나 | ⚠️ | 서버를 하나 더 운영하는 부담이 크다. Redis Stream으로 충분할 수 있다 |
+| 지난 이벤트를 다시 처리하거나, 새 서비스가 과거 이벤트부터 받아야 한다 | ❌ | ack하면 지워진다 → Kafka |
+| 아주 많은 이벤트를 오래 보관하는 이벤트 로그, 데이터 파이프라인 | ❌ | 큐는 오래 쌓아두는 용도가 아니다 → Kafka |
+
+**→ RabbitMQ는 “우체국 분류 센터”이다.**
+
+- 주소만 적어서 맡긴다.
+
+  Producer는 routing key를 붙여 Exchange에 보낸다. 누가 받는지는 모름.
+
+- 분류 규칙대로 사서함에 넣는다.
+
+  Binding 규칙에 맞는 큐에 넣는다. 맞는 사서함이 없으면 버려진다.
+
+- 사서함은 받는 쪽마다 하나
+
+  서비스마다 큐를 두면 각자 받고, 같은 서비스의 서버끼리는 나눠 받는다.
+
+- 수령 확인을 받아야 끝난다.
+
+  ack 전까지 남아있고, 받는 사람이 사라지면 다시 넣어 다른 사람에게 준다.
+
+- 배달할 수 없는 우편은 반송함으로
+
+  계속 실패하는 메시지는 DLX로 보낸다.
+
+- 배달이 끝난 우편은 남지 않는다.
+
+  ack하면 지워진다. 다시 읽어야 한다면 Kafka.
+
+</details>
+
+<details>
+<summary>Kafka</summary>
+
+**Kafka는 메시지를 로그(기록)로 디스크에 계속 쌓아두고,**
+
+**받는 쪽이 어디까지 읽었는지(offset)를 스스로 기억하며 읽어가는 이벤트 스트리밍 플랫폼**
+
+| RabbitMQ의 한계 | Kafka에서는? |
+| --- | --- |
+| ack하면 지워져서 지난 메시지를 다시 읽을 수 없다 | 읽어도 지워지지 않는다. 
+보관 기간(기본 7일) 동안 남아서 다시 읽을 수 있다 |
+| 나중에 붙은 서비스는 과거 이벤트를 받을 수 없다 | 새로 붙은 서비스가 처음부터 읽을 수 있다 |
+| 큐 하나는 노드 한 대(리더)가 처리한다 | 토픽을 **파티션**으로 쪼개서 여러 서버가 나눠 처리한다 |
+| 큐는 오래, 많이 쌓아두는 용도가 아니다 | 오래, 많이 쌓아두는 것이 기본이다 |
+
+Kafka는 Redis Stream과 매우 비슷하다.
+
+로그에 쌓고, 컨슈머 그룹으로 나눠 읽고, 그룹마다 어디까지 읽었는지 기억하는 구조가 같다.
+
+**Kafka는 이것을 디스크에, 여러 서버로 나눠서, 대규모로 한다.**
+
+## 구조
+
+```mermaid
+flowchart LR
+    P[주문 서버<br/>Producer]
+    subgraph T["Topic: order-events"]
+        P0["Partition 0"]
+        P1["Partition 1"]
+        P2["Partition 2"]
+    end
+    subgraph G1["Consumer Group: notification"]
+        C1[알림 서버 1]
+        C2[알림 서버 2]
+    end
+    subgraph G2["Consumer Group: point"]
+        C3[포인트 서버]
+    end
+    P --> P0 & P1 & P2
+    P0 --> C1
+    P1 --> C1
+    P2 --> C2
+    P0 --> C3
+    P1 --> C3
+    P2 --> C3
+```
+
+- **Broker**: Kafka 서버 한 대. 보통 여러 대를 묶어 클러스터로 쓴다.
+- **Topic**: 메시지를 종류 별로 모아두는 곳. `order-events`처럼 이름을 붙인다.
+- **Partition**: 토픽을 나눈 조각. 파티션마다 다른 브로커가 맡아서 일을 나눠 처리한다.
+- **Offset**: 파티션 안에서 메시지의 번호. 컨슈머 그룹은 “어디까지 읽었는지”를 offset으로 기억한다.
+- **Consumer Group**: 같은 일을 하는 컨슈머의 묶음. 그룹끼리는 같은 메시지를 각자 받고, 그룹 안에서는 파티션을 나눠 맡는다.
+- **Key**: 메시지에 붙이는 값. 같은 key는 항상 같은 파티션으로 간다.
+
+### **offset**
+
+```java
+Partition 0:  [0] [1] [2] [3] [4] [5] [6]   ← 새 메시지는 끝에 붙는다
+                          ↑           ↑
+                     point 그룹    notification 그룹
+                   (여기까지 읽음)   (여기까지 읽음)
+```
+
+- 메시지를 읽어도 지워지지 않는다. 그룹마다 offset 위치만 다르다.
+- 책갈피를 앞으로 되돌리면 지난 메시지를 다시 처리할 수 있다.
+- 새로 만든 그룹은 처음부터 읽을 수도, 현재부터 읽을 수도 있다.
+- 보관 기간이 지나면 오래된 메시지부터 지운다.
+
+## 핵심 특징
+
+1. 메시지를 읽어도 지워지지 않는다. 보관 기간 동안 디스크에 남는다.
+2. 컨슈머 그룹마다 offset을 따로 기억한다.
+
+   그래서 같은 메시지를 그룹마다 각자 읽고, 필요하면 되돌려서 다시 읽는다.
+
+3. Topic을 파티션으로 나눠 여러 서버가 나눠 처리한다. 그래서 처리량이 높다.
+4. 같은 key는 같은 파티션으로 가서, 그 key의 메시지 순서는 지켜진다.
+5. 그룹 안에서는 파티션 하나를 컨슈머 하나가 맡는다. 파티션이 3개면 그룹 안의 컨슈머도 3개까지만 일을 나눠 갖는다.
+6. 컨슈머가 가져간다(pull). RabbitMQ처럼 브로커가 push하는 방식이 아니다.
+
+### Redis Stream, RabbitMQ, Kafka 비교
+
+|  | Redis Stream | RabbitMQ | Kafka |
+| --- | --- | --- | --- |
+| 메시지를 모아두는 곳 | Stream | Queue | Topic(파티션으로 나뉨) |
+| 서비스마다 각자 받기 | 서비스마다 그룹 | 서비스마다 큐 | 서비스마다 그룹 |
+| 처리 완료 표시 | 메시지마다 `XACK` | 메시지마다 ack | offset 커밋 |
+| 처리한 메시지 | 남는다 (정리는 직접) | 지워진다 | 남는다 (보관 기간 동안) |
+| 저장 | 메모리 | 디스크 | 디스크 |
+| 일을 나누는 단위 | 메시지 | 메시지 | 파티션 |
+
+RabbitMQ는 메시지 하나한에 ack를 보내지만,
+
+Kafka는 “이 파티션은 여기까지 처리했다”고 `위치를 커밋한다`. 그래서 중간의 메시지 하나만 실패했을 때, 그것만 따로 다시 받는 기능은 없다.
+
+## 스프링에서는?
+
+**의존성**
+
+```groovy
+// Spring Boot 4
+implementation 'org.springframework.boot:spring-boot-starter-kafka'
+```
+
+```groovy
+spring:
+  kafka:
+    bootstrap-servers: localhost:9092
+```
+
+```java
+// 토픽 만들기: 파티션 3개
+@Bean
+public NewTopic orderEvents() {
+    return TopicBuilder.name("order-events").partitions(3).replicas(1).build();
+}
+
+// 보내기: 토픽 + key + 메시지. 같은 주문 번호는 같은 파티션으로 간다
+kafkaTemplate.send("order-events", String.valueOf(orderId), "order.completed");
+
+// 받기: 토픽 + 컨슈머 그룹
+@KafkaListener(topics = "order-events", groupId = "notification")
+public void handle(String message) {
+    log.info("[알림] {}", message);
+}
+```
+
+## 한계
+
+1. RabbitMQ와 다르게 라우팅 기능이 없다.
+2. 메시지별 ack가 아니라 offset 커밋이라, 재시도와 DLT를 직접 정해야한다.
+3. 작은 서비스에는 과하다.
+
+## 정리
+
+**사용 상황: 이벤트를 쌓아두고 여러 곳에서 각자 읽어야 하거나, 아주 많은 이벤트를 처리해야 할 때 쓴다.**
+
+| 상황 | Kafka | 이유 |
+| --- | --- | --- |
+| 지난 이벤트를 다시 처리해야 한다 (버그 수정 후 재처리 등) | ✅ | offset을 되돌려 다시 읽는다 |
+| 새로 만든 서비스가 과거 이벤트부터 받아야 한다 | ✅ | 새 그룹이 처음부터 읽는다 |
+| 클릭 로그, 주문 이벤트처럼 아주 많은 이벤트 | ✅ | 파티션으로 나눠 여러 서버가 처리한다 |
+| 여러 팀이 같은 이벤트를 각자의 속도로 가져간다 | ✅ | 그룹마다 offset이 따로 있다 |
+| 메시지 종류별 라우팅, 메시지마다 재시도와 DLQ | ❌ | RabbitMQ가 더 쉽다 |
+| 작은 서비스의 간단한 비동기 작업 | ❌ | 운영 부담이 크다. Redis Stream이나 RabbitMQ로 충분하다 |
+
+**→ Kafka는 “책갈피를 끼워 읽는 기록 보관소”다.**
+
+- 기록은 버리지 않는다.
+
+  읽어도 지우지 않고, 보관 기간동안 남긴다.
+
+- 독자마다 책갈피가 있다.
+
+  컨슈머 그룹마다 offset을 따로 기억한다. 되돌려서 다시 읽을 수도 있다.
+
+- 서가를 나눠 여러 사서가 관리한다.
+
+  토픽을 파티션으로 나눠 여러 서버가 처리한다.
+
+- 같은 주제는 같은 서가에 꽂는다.
+
+  같은 key는 같은 파티션으로 가서 순서가 지켜진다.
+
+</details>
+
+<details>
+<summary>Transaction Outbox로 예매 완료 이벤트를 유실 없이 발행하기 (feat. RabbitMQ)</summary>
+
+## 문제 상황
+
+현재 `confirm()`은 하나의 트랜잭션이고, 토스 승인 뒤에도 `payment.confirm()`이나 Redis 선점 해제 등에서 실패해 롤백될 수도 있다.
+
+이때, 트랜잭션 안에서 바로 `rabbitTemplate.convertAndSend()`를 호출하면 롤백된 예매에 대해 “예매 완료” 알림과 포인트 적립이 나가게 된다.
+
+**PaymentService**
+
+```groovy
+/***
+     * 함수 기능: 좌석을 확정하여 예매를 생성하고 토스에 결제 승인을 요청한다.
+     * @param paymentKey 토스가 발급한 결제 키
+     * @param orderId 서버가 생성한 주문 번호
+     * @param amount 토스가 리다이렉트 파라미터로 보낸 금액 (대조용으로만 쓴다)
+     * @return PaymentConfirmResponse 예매 ID, 주문 정보, 확정된 좌석
+     */
+    @Transactional
+    public PaymentConfirmResponse confirm(String paymentKey, String orderId, Integer amount) {
+
+        Payment payment = paymentRepository.findByOrderId(orderId)
+                .orElseThrow(() -> new PaymentException(PaymentErrorCode.PAYMENT_ORDER_NOT_FOUND));
+
+        // 결제 요청 응답으로 전달받은 amount와 DB에 저장한 금액과 대조한다.
+        if (!payment.getTotalAmount().equals(amount)) {
+            log.warn("[결제 금액 불일치] orderId={}, 저장된 금액={}, 전달된 금액={}",
+                    orderId, payment.getTotalAmount(), amount);
+            throw new PaymentException(PaymentErrorCode.PAYMENT_AMOUNT_MISMATCH);
+        }
+
+        List<PaymentSeat> paymentSeats = paymentSeatRepository.findAllByPaymentId(payment.getId());
+
+        // 좌석 예매를 확정하여 DB에 저장한다.
+        Reservation reservation = reservationService.reserve(
+                payment.getMember(),
+                payment.getScreening(),
+                payment.getTotalAmount(),
+                toSeatCommands(paymentSeats));
+
+        // 토스에 보내기 전에 시도를 남긴다. payment를 변경하기 전에 호출해야 FK 락에 막히지 않는다.
+        Long confirmId = paymentConfirmRecorder.record(payment.getId(), paymentKey, payment.getTotalAmount());
+
+        payment.linkReservation(reservation);
+
+        // 좌석을 확보한 뒤 토스에 결제 승인 요청을 보낸다.
+        TossPaymentConfirmResponse result = requestConfirm(payment, paymentKey, confirmId);
+
+        // 아래 로컬 처리가 실패해 롤백되어도 승인된 사실은 남아야 한다.
+        markConfirmApproved(confirmId, result);
+
+        payment.confirm(
+                result.paymentKey(),
+                TossPaymentMethod.from(result.method()),
+                result.approvedAt().toLocalDateTime(),
+                result.lastTransactionKey());
+
+        // 좌석이 reservation_seat에 확정됐으므로 선점은 더 이상 필요 없다.
+        seatHoldRepository.release(payment.getScreening().getId(), toSeatPositions(paymentSeats));
+
+        log.info("[결제 승인 완료] orderId={}, reservationId={}, amount={}",
+                orderId, reservation.getId(), payment.getTotalAmount());
+
+        return PaymentConfirmResponse.of(payment, reservation, paymentSeats);
+    }
+```
+
+**생길 수 있는 문제 두 가지**
+
+| 문제 | 상황 | 결과 |
+| --- | --- | --- |
+|   1. 유령 메시지 | 트랜잭션 안에서 `convertAndSend` → 이후 롤백 | 예매는 없는데 “예매 완료” 알림과 포인트 적립이 나감 |
+| 2. 메시지 유실 | DB 커밋 성공 → 발행 직전에 서버가 죽거나 RabbitMQ가 다운 | 예매는 됐는데 알림과 포인트가 영영 안나감 |
+
+## 해결 방법1: `@TransactionalEventListener(AFTER_COMMIT)`
+
+위 1번 문제는 해결 되지만, 2번 문제는 못한다.
+
+```groovy
+// confirm() 안
+eventPublisher.publishEvent(new ReservationCompletedEvent(reservation.getId(), ...));
+
+// 별도 리스너
+@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+public void on(ReservationCompletedEvent e) {
+    rabbitTemplate.convertAndSend("order.exchange", "order.completed", e);
+}
+```
+
+커밋된 뒤에만 발행하니 유령 메시지는 사라진다.
+
+하지만 커밋과 발행 사이에 서버가 죽거나 RabbitMQ가 응답하지 않으면 이벤트가 메모리에서 사라진다.
+
+## 해결 방법2: Transactional Outbox
+
+**핵심 아이디어: “메시지를 보내는 것”을 “DB에 한 줄 쓰는 것”으로 바꾼다.**
+
+```groovy
+[confirm() 트랜잭션]
+	reservation INSERT
+	payment UPDATE
+	outbox_event INSERT <- 같은 트랜잭션이라 함께 커밋되거나 함께 롤백됨
+				|
+				|  커밋된 것만 보임
+				v
+[Relay (별도 스레드/스케줄러)]
+	outbox_event에서 PENDING 조회 -> RabbitMQ 발행 -> publisher confirm 수신 -> PUBLISHED로 변경				
+```
+
+- 롤백되면 outbox 행도 같이 사라지니 `유령 메시지가 없다.`
+- 커밋되면 outbox 행이 DB에 남아 있으니, 발행에 실패하거나 서버가 죽어도 Relay가 `다시 시도 한다.`
+- 대신 “발행 성공 → PUBLISHED 표시 전에 죽는” 경우에는 같은 메시지가 두 번 나갈 수 있다.
+
+  그래서 `at-least-once 전달 + 소비자 멱등 처리`를 같이 한다.
+
+
+### 1. 발행할 메시지를 담을 OutboxEvent 테이블 생성
+
+```groovy
+@Entity
+@Table(name = "outbox_event")
+@Getter
+@NoArgsConstructor(access = AccessLevel.PROTECTED)
+public class OutboxEvent extends BaseEntity {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @Column(name = "id")
+    private Long id;
+
+    // RabbitMQ로 보낼 때 쓸 routing key (예: order.completed)
+    @Column(name = "routing_key", length = 100, nullable = false)
+    private String routingKey;
+
+    // 메시지 본문(JSON). 발행할 때 그대로 바이트로 보낸다.
+    @Column(name = "payload", columnDefinition = "TEXT", nullable = false)
+    private String payload;
+
+    // 브로커에 전송했는지 여부. Relay가 false인 행만 골라 보낸다.
+    @Column(name = "published", nullable = false)
+    private boolean published;
+
+    public OutboxEvent(String routingKey, String payload) {
+        this.routingKey = routingKey;
+        this.payload = payload;
+    }
+
+    public void markPublished() {
+        this.published = true;
+    }
+}
+```
+
+### 2. 결제 승인 트랜잭션에서 outbox 저장
+
+**PaymentService**
+
+```groovy
+-> 토스 승인 요청
+-> payment.confirm(...)
+-> Redis 선점 해제
+-> outbox 저장 (여기)
+// 같은 트랜잭션에서 저장하므로 결제가 롤백되면 이 메시지도 함께 사라진다.
+  outboxEventRepository.save(new OutboxEvent("order.completed",
+          jsonMapper.writeValueAsString(new OrderEvent(orderId, payment.getMember().getId()))));
+```
+
+**변환 과정**
+
+```groovy
+new OrderEvent("cgv_3f2a...-9c1d", 7L) // Java 객체 (record)
+              |
+              |  // jsonMapper.writeValueAsString(...)
+              v
+"{\"orderId\":\"cgv_3f2a...-9c1d\",\"memberId\":7}"   // String
+							|
+							|  // outboxEventRepository.save(...)
+							v
+outbox_event.payload = {"orderId":"cgv_3f31...-9c1d", "memberId":7}
+```
+
+### 3. Relay(스케줄러)로 RabbitMQ 발행
+
+쌓은 행을 주기적으로 읽어 RabbitMQ로 보내고 `published=true`로 표시하는 Relay를 추가한다.
+
+```groovy
+outbox_event (published=false)
+			|
+			|  // 1초마다 최대 100건 조회
+			v
+OutboxRelay - rabbitTemplate.send(order.exchange, routingKey, JSON) -> notification.queue / point.queue
+			|
+			|  // 전송 성공
+			v
+published=true (트랜잭션 커밋 시 반영)
+```
+
+**OutboxRelay**
+
+```groovy
+@Scheduled(fixedDelay = 1000)
+    @Transactional
+    public void relay() {
+        for (OutboxEvent event : outboxEventRepository.findTop100ByPublishedFalseOrderByIdAsc()) {
+            
+            Message message = MessageBuilder.withBody(event.getPayload().getBytes(StandardCharsets.UTF_8))
+                    .setContentType(MessageProperties.CONTENT_TYPE_JSON)
+                    .build();
+
+            rabbitTemplate.send(RabbitConfig.EXCHANGE, event.getRoutingKey(), message);
+            event.markPublished();
+        }
+    }
+```
+
+### 4. 확인하기
+
+![img_3.png](img_3.png)
+
+Consumer가 총 2개의 notification.queue의 메시지를 처리했다.
+
+## `REQUIRES_NEW`와 `Transactional Outbox`
+
+@Transactional(propagation=REQUIRES_NEW)을 사용하는 경우는 로그 기능과 같이 부가적인 기능의 오류에 의해 주요 비즈니스 로직도 같이 롤백되면 안되니까 트랜잭션을 분리한 것이고,
+
+Transactional Outbox 패턴은 메시지가 사라지는 것을 방지하기 위해 주요 비즈니스 로직의 트랜잭션이랑 같이 묶어 DB에 저장해버리는 것.
+
+|  | **`REQUIRES_NEW`** | **`Transactional Outbox`** |
+| --- | --- | --- |
+| 질문 | 부가 작업이 실패하면 본 작업도 취소돼야 하나? | 본 작업이 취소되면 이벤트도 취소돼야 하나? |
+| 답 | 아니다 → 운명을 분리 | 그렇다 → 운명을 묶음 |
+| 커밋/롤백 | 각자 독립 | 함께 커밋되거나 함께 롤백 |
+| 대표 예 | 감사 로그, 실패 이력, 시도 기록 | 예매 완료 이벤트, 포인트 적립 이벤트 |
+
+</details>
