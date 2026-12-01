@@ -15,6 +15,7 @@ import com.ceos24.cgv.global.exception.CustomException;
 import com.ceos24.cgv.global.exception.ErrorCode;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCancelAttempt;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCancelRetryTarget;
+import com.ceos24.cgv.domain.reservation.dto.ReservationConfirmedEvent;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCreateRequest;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCreateRequest.SeatRequest;
 import com.ceos24.cgv.domain.reservation.dto.ReservationDetailRow;
@@ -32,6 +33,7 @@ import com.ceos24.cgv.domain.user.entity.User;
 import com.ceos24.cgv.domain.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
@@ -65,6 +67,7 @@ public class ReservationService {
     private final PaymentRepository paymentRepository;
     private final PaymentCancelRepository paymentCancelRepository;
     private final Clock clock;
+    private final ApplicationEventPublisher eventPublisher;
 
     @Transactional
     public ReservationResponse create(Long userId, ReservationCreateRequest req) {
@@ -136,6 +139,7 @@ public class ReservationService {
 
         payment.approve(approved.method(), approved.approvedAtIn(clock.getZone(), now));
         reservation.confirm(now);
+        eventPublisher.publishEvent(ReservationConfirmedEvent.from(reservation));
         return ReservationResponse.from(reservation, now);
     }
 
@@ -193,6 +197,7 @@ public class ReservationService {
         if (reservation.isPending()) {
             if (!reservation.isScreeningStarted(now)) {
                 reservation.confirmAfterRecovery(now);
+                eventPublisher.publishEvent(ReservationConfirmedEvent.from(reservation));
                 return Optional.empty();
             }
             reservation.expireAfterScreeningStarted(now);

@@ -35,3 +35,10 @@ toss-payments:
 # 결과 불명 결제 정리 스케줄러를 끈다. 테스트는 정리 메서드를 직접 부른다(SchedulingConfig).
 scheduling:
   enabled: false
+
+# 알림 지연을 없앤다. 지연이 있으면 확정하는 테스트마다 알림 스레드가 2초씩 남는다.
+notification:
+  delay: 0s
+  core-pool-size: 2
+  max-pool-size: 4
+  queue-capacity: 100

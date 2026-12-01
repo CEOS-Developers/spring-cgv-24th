@@ -60,6 +60,14 @@ toss-payments:
   client-key: ${TOSS_CLIENT_KEY}
   secret-key: ${TOSS_SECRET_KEY}
 
+# 예매 확정 티켓 알림. 외부 알림 API가 없어 delay만큼 멈춰 느린 응답을 흉내 낸다.
+# 알림은 기다리는 시간이 대부분이라 적은 스레드로 충분하다. 큐가 차면 버린다(AsyncConfig).
+notification:
+  delay: 2s
+  core-pool-size: 2
+  max-pool-size: 4
+  queue-capacity: 100
+
 logging:
   level:
     org.hibernate.SQL: debug

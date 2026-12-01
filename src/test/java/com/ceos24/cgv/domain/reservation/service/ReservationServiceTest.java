@@ -23,6 +23,7 @@ import com.ceos24.cgv.domain.reservation.repository.ReservationSeatRepository.Se
 import com.ceos24.cgv.domain.reservation.entity.ReservationSeat;
 import com.ceos24.cgv.domain.reservation.entity.ReservationStatus;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCancelAttempt;
+import com.ceos24.cgv.domain.reservation.dto.ReservationConfirmedEvent;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCreateRequest;
 import com.ceos24.cgv.domain.reservation.dto.ReservationDetailRow;
 import com.ceos24.cgv.domain.reservation.dto.ReservationPaymentAttempt;
@@ -40,6 +41,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -79,6 +81,7 @@ class ReservationServiceTest {
     @Mock ReservationSeatRepository reservationSeatRepository;
     @Mock PaymentRepository paymentRepository;
     @Mock PaymentCancelRepository paymentCancelRepository;
+    @Mock ApplicationEventPublisher eventPublisher;
 
     ReservationService service;
 
@@ -86,7 +89,7 @@ class ReservationServiceTest {
     void setUp() {
         Clock clock = Clock.fixed(NOW.atZone(ZONE).toInstant(), ZONE);
         service = new ReservationService(reservationRepository, screeningRepository,
-                userRepository, reservationSeatRepository, paymentRepository, paymentCancelRepository, clock);
+                userRepository, reservationSeatRepository, paymentRepository, paymentCancelRepository, clock, eventPublisher);
     }
 
     // ─── create ───────────────────────────────────────────────────────────────
@@ -441,6 +444,11 @@ class ReservationServiceTest {
         assertThat(payment.getPaymentKey()).isEqualTo("tgen_test_key");
         assertThat(payment.getMethod()).isEqualTo("카드");
         assertThat(payment.getApprovedAt()).isEqualTo(NOW);
+        // 알림은 커밋 뒤 리스너가 보낸다. 여기서는 확정과 같은 트랜잭션에서 발행만 하는지 본다
+        ArgumentCaptor<ReservationConfirmedEvent> event = ArgumentCaptor.forClass(ReservationConfirmedEvent.class);
+        verify(eventPublisher).publishEvent(event.capture());
+        assertThat(event.getValue().reservationId()).isEqualTo(1L);
+        assertThat(event.getValue().seatLabels()).containsExactly("A1");
     }
 
     @Test
@@ -464,6 +472,7 @@ class ReservationServiceTest {
         assertThat(hold.getSeats()).allMatch(ReservationSeat::isOccupied);
         // 거절을 반복해 좌석을 붙잡지 못하도록 원래 만료 시각으로 돌아간다
         assertThat(hold.getExpiresAt()).isEqualTo(before);
+        verify(eventPublisher, never()).publishEvent(any());
     }
 
     @Test
@@ -483,6 +492,7 @@ class ReservationServiceTest {
                 .extracting("errorCode").isEqualTo(ErrorCode.INVALID_PAYMENT_STATUS);
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
         assertThat(hold.getStatus()).isEqualTo(ReservationStatus.PENDING);
+        verify(eventPublisher, never()).publishEvent(any());
     }
 
     // ─── getById ──────────────────────────────────────────────────────────────
