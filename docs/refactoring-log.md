@@ -3271,3 +3271,52 @@ A안은 바로 처리한다. 원래 요청의 T2와 겹쳐도 행 잠금 + `IN_P
 | `docs/perf/` | 실험 데이터·측정 SQL |
 | `loadtest/scripts/movies.js`, `docker-compose.loadtest.yml` | 캐시 측정 시나리오, `CACHE_TYPE` |
 | `README.md` | 「성능 최적화」 절, 측정 스크린샷(`docs/images/perf/`) |
+
+## 8주차 과제 2: 비동기 처리 — 예매 확정 티켓 알림
+
+예매 확정 뒤의 모바일 티켓 알림을 `@Async`로 분리했다. 실제 알림 API가 없어 `NotificationClient`가 `Thread.sleep(2초)`으로 느린 외부 API를 흉내 낸다.
+
+### 결정 1 — 대상은 확정 뒤 알림 (사용자 선택)
+
+- 결제 승인은 토스 결과로 응답이 정해져 동기로 둔다. 알림은 응답을 바꾸지 않는 일이라 비동기로 뺀다
+- 구분 기준: 이 작업이 실패하면 회원에게 줄 응답이 달라지는가. 달라지면 T2 안(응답 전), 아니면 커밋 뒤
+- 대안: 환불(결과를 응답해야 해 동기), 영화 목록 캐시 미리 갱신(Caffeine 실행기 문제), 웹훅(보류 중)
+
+### 결정 2 — 커밋 후 이벤트 + 별도 빈
+
+- `ReservationService`가 확정 트랜잭션 안에서 `ReservationConfirmedEvent`를 발행만 하고, `ReservationTicketNotifier`가 `@Async` + `@TransactionalEventListener(AFTER_COMMIT)`로 받는다. 롤백된 확정에 알림이 가지 않는다
+- 이벤트에 알림 내용(영화·지점·상영관·시각·좌석)을 담는다. 알림 스레드가 DB를 다시 읽으면 2초 동안 커넥션을 쥔다
+- 리스너를 서비스 밖 빈으로 둬 내부 호출로 `@Async`가 무시되는 문제를 피한다
+- 결과 불명 정리 경로의 `confirmAfterRecovery` 분기에서도 같은 이벤트를 발행한다
+
+### 결정 3 — 알림 전용 풀, 거절은 로그 남기고 버림 (사용자 선택)
+
+- core 2 / max 4 / queue 100, `notify-` 접두사, `ContextPropagatingTaskDecorator`(traceId 전달), 종료 시 30초 대기
+- `AbortPolicy` 불가: 커밋 후 리스너의 예외가 결제 확정 요청으로 올라가 `complete()`의 catch에서 `PAYMENT_RESULT_UNKNOWN`이 된다
+- `CallerRunsPolicy` 불가: 결제 응답 스레드가 알림을 대신 돌아 비동기 의미가 없어진다
+- 예외는 `AsyncUncaughtExceptionHandler`에서 메서드·인자(이벤트 전체)를 ERROR로 남긴다. 기본 처리기는 어느 예매인지 남기지 않는다
+- 한계: 메모리 큐라 서버가 죽으면 대기 중 알림이 사라지고 재시도도 없다. 보장하려면 아웃박스 + 재처리 스케줄러. 이번 범위 밖
+
+### 측정
+
+- 같은 통합 테스트에서 `@Async`만 떼고/붙이고 측정(알림 지연 2초, 토스 mock)
+- 결제 응답 2,323ms → 321ms, 알림 완료 2,322ms → 2,363ms. 응답만 줄고 작업 시간은 그대로다
+- 알림 스레드에서 예매를 읽으면 `RESERVED` → 커밋 뒤 실행 확인
+- 로컬 앱 실제 결제 로그는 아직 찍지 않았다(테스트 로그로 대신함)
+
+### 측정 중 메모
+
+- 첫 전체 테스트에서 MySQL 테스트 컨테이너 28개가 실패했다. Docker Desktop이 꺼져 있었다. 켜고 다시 돌려 509개 통과
+- Docker Desktop은 사용자 설치(`%LOCALAPPDATA%\Programs\DockerDesktop`)라 `Program Files` 경로에 없다
+
+### 변경 파일
+
+| 파일 | 내용 |
+|---|---|
+| `AsyncConfig`(신규), `NotificationProperties`(신규) | `@EnableAsync`, 알림 풀, 거절 정책, 예외 처리기 |
+| `NotificationClient`(신규) | 가짜 외부 알림 API |
+| `ReservationConfirmedEvent`(신규), `ReservationTicketNotifier`(신규) | 이벤트와 커밋 후 비동기 리스너 |
+| `ReservationService` | 확정 두 경로에서 이벤트 발행 |
+| `application.yaml`(앱·테스트) | `notification.*`. 테스트는 지연 0 |
+| 테스트 | `ReservationTicketNotifierTest`·`AsyncConfigTest`(신규), `ReservationServiceTest` 발행 검증. 전체 509개 통과 |
+| `README.md` | 「CGV에 적용 — 예매 확정 티켓 알림」 절 |

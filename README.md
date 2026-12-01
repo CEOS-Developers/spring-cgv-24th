@@ -5102,3 +5102,105 @@ public ThreadPoolTaskExecutor webhookExecutor() {
 Java 21의 **가상 스레드**는 OS 스레드가 아니라 JVM이 관리하는 가벼운 스레드라, 블로킹 I/O를 기다리는 동안 OS 스레드를 놓아줍니다. 수십만 개를 만들어도 되므로 **풀에 담아 재사용할 필요가 없고**, 작업마다 새로 만드는 것이 권장 방식입니다. Spring Boot에서는 `spring.threads.virtual.enabled=true`로 요청 처리와 `@Async`에 적용할 수 있습니다.
 
 다만 스레드 수의 한계가 사라지는 것이지, **뒤에 있는 자원의 한계는 그대로입니다.** 가상 스레드 수만 개가 커넥션 20개를 두고 다투면 결과는 같습니다. 동시 실행 수는 풀 크기 대신 세마포어 등으로 따로 제한해야 합니다. 이 프로젝트는 결제 지표 갱신처럼 가끔 한 번 도는 작업에만 가상 스레드를 씁니다.
+
+### CGV에 적용 — 예매 확정 티켓 알림
+
+#### 어떤 기능에, 왜
+
+**결제가 끝나 예매가 확정되면 회원에게 모바일 티켓 알림을 보내는 기능**에 `@Async`를 적용했습니다. 실제 알림 API(알림톡·문자)는 연동하지 않았고, `NotificationClient`가 설정한 시간(2초)만큼 멈춰 느린 외부 API를 흉내 냅니다.
+
+이 기능을 고른 이유는 **응답과 무관한 일이 응답을 붙잡는 전형적인 자리**이기 때문입니다.
+
+- 결제 승인 자체는 비동기로 바꿀 수 없습니다. 토스의 결과를 받아야 예매를 확정할지 정하고, 그 결과를 회원에게 응답해야 합니다(「이 프로젝트에서는」 참고).
+- 반면 확정 **뒤의** 알림은 회원이 받을 응답을 바꾸지 않습니다. 동기로 두면 알림 API가 2초 걸릴 때 결제 응답도 2초 늦어지고, 알림 API가 실패하면 이미 돈이 빠진 결제가 실패처럼 보일 수 있습니다.
+- 다른 후보도 검토했습니다. 환불은 결과를 회원에게 돌려줘야 해서 동기여야 하고, 영화 목록 캐시를 미리 갱신하는 일은 Caffeine 자체 실행기의 문제라 「응답 전/후 작업 구분」과 맞지 않았습니다. 웹훅은 결제창 전환 이후로 미뤄 두었습니다.
+
+#### 응답 전에 끝나야 하는 일 / 나중에 해도 되는 일
+
+| | 응답 전에 끝나야 함 (동기, 승인 T2 안) | 응답 뒤에 해도 됨 (비동기) |
+|---|---|---|
+| **작업** | 결제 승인 반영(`DONE`), 예매 확정(`RESERVED`), 응답 생성 | 티켓 알림 발송 |
+| **기준** | 실패하면 회원에게 다른 응답을 줘야 하거나, 결제와 예매 상태가 어긋나는 일 | 실패해도 예매는 유효하고(내 예매에서 확인 가능), 늦거나 빠져도 데이터가 어긋나지 않는 일 |
+
+구분 기준을 한 문장으로 하면 **"이 작업이 실패했을 때 회원에게 돌려줄 응답이 달라지는가"** 입니다. 달라지면 응답 전에, 달라지지 않으면 응답 뒤에 둡니다.
+
+#### 구조
+
+```
+ReservationPaymentService.confirm
+  └─ ReservationService.completePayment   (승인 T2, @Transactional)
+       ├─ payment.approve(), reservation.confirm()
+       └─ publishEvent(ReservationConfirmedEvent)     ← 발행만 하고 바로 다음 줄로
+                       │ 커밋
+                       ▼
+ReservationTicketNotifier.sendTicket                  ← @Async("notificationExecutor")
+  (notify-N 스레드)                                       + @TransactionalEventListener(AFTER_COMMIT)
+       └─ NotificationClient.send()                   ← 2초 대기 (외부 API 흉내)
+```
+
+- **커밋 뒤에 보냅니다(`AFTER_COMMIT`).** 트랜잭션 안에서 바로 `@Async`를 부르면 커밋 전에 알림이 나갈 수 있고, 확정이 롤백돼도 티켓이 갑니다. 다른 스레드는 아직 커밋되지 않은 확정을 볼 수도 없습니다.
+- **알림 내용을 이벤트에 담아 넘깁니다.** 영화·지점·상영관·시각·좌석은 T2에서 이미 읽은 값입니다. 알림 스레드가 DB를 다시 읽으면 알림 API를 기다리는 2초 동안 커넥션을 쥐는데, 7주차 측정에서 먼저 바닥난 자원이 커넥션 풀(20개)이었습니다.
+- **리스너를 별도 빈으로 뒀습니다.** `ReservationService` 안의 메서드로 두면 내부 호출이라 프록시를 거치지 않아 `@Async`가 조용히 무시됩니다(「Self-Invocation 문제」).
+- **결과 불명 결제를 정리하며 확정할 때도 같은 이벤트를 발행합니다.** 늦게 확정된 예매도 알림을 받습니다.
+
+#### 스레드 풀 설정
+
+`AsyncConfig`에 알림 전용 풀(`notificationExecutor`)을 두고, 값은 `application.yaml`의 `notification.*`로 뺐습니다.
+
+| 설정 | 값 | 이유 |
+|---|---|---|
+| core / max | 2 / 4 | 알림은 대부분 외부 응답을 기다리는 시간이라 스레드가 많을 필요가 없습니다. 결제가 몰리는 순간에도 초당 확정 건수는 많지 않습니다 |
+| queue | 100 | 유한하게 둡니다. Boot 기본값(무한)이면 스레드가 core에서 늘지 않고, 밀린 작업이 메모리에 끝없이 쌓입니다 |
+| 스레드 이름 | `notify-` | 로그에서 요청 스레드(`http-nio-*`)와 구분됩니다 |
+| `TaskDecorator` | `ContextPropagatingTaskDecorator` | Micrometer Tracing의 traceId를 알림 스레드로 옮깁니다. 알림 실패 로그를 원래 결제 요청과 묶을 수 있습니다 |
+| 종료 | 작업 완료까지 최대 30초 대기 | 배포로 내려갈 때 큐에 남은 알림을 가능한 한 보냅니다 |
+| **거절 정책** | **로그를 남기고 버림** | 아래 설명 |
+
+**거절 정책을 기본값(`AbortPolicy`)으로 둘 수 없었습니다.** 풀과 큐가 가득 차면 `AbortPolicy`는 예외를 던지는데, 이 예외는 커밋 후 리스너를 거쳐 **결제 확정 요청으로 올라옵니다.** `ReservationPaymentService`는 토스 승인 뒤에 난 예외를 "결과 모름"으로 응답하므로, 이미 확정된 결제를 회원에게 결과를 모른다고 알리게 됩니다. `CallerRunsPolicy`는 알림이 사라지지 않는 대신 결제 응답 스레드가 2초짜리 알림을 대신 실행해 비동기로 만든 이유가 없어집니다. 알림이 빠져도 예매는 확정됐고 내 예매에서 볼 수 있어, **버리고 ERROR 로그를 남기는 쪽**을 골랐습니다.
+
+기본 실행기와 풀을 나눈 것은 「스레드 수를 늘릴 때 고려할 점」 5번(벌크헤드)과 같은 이유입니다. 알림 API가 느려져도 알림 풀만 밀립니다.
+
+#### 비동기 작업에서 예외가 나면
+
+`sendTicket`은 반환값이 `void`라 **예외가 호출한 쪽(결제 요청)으로 돌아가지 않습니다.** 결제 응답은 이미 나갔고, 예외는 `AsyncUncaughtExceptionHandler`가 받습니다. 기본 처리기는 메서드 이름만 남겨 어느 예매의 알림이 실패했는지 알 수 없어서, `AsyncConfig.getAsyncUncaughtExceptionHandler()`에서 **메서드와 인자(이벤트 전체)를 ERROR로 남기게** 바꿨습니다.
+
+```
+ERROR [notify-2] AsyncConfig : [Async] 비동기 작업 실패 method=ReservationTicketNotifier.sendTicket
+      params=[ReservationConfirmedEvent[reservationId=2, userId=2, movieTitle=알림영화, ...]]
+java.lang.RuntimeException: 알림 API 장애
+```
+
+테스트(`ReservationTicketNotifierTest`)로 확인한 것은 다음과 같습니다.
+
+- 알림이 예외를 던져도 결제 응답은 `RESERVED`이고 예매 확정은 그대로입니다.
+- 실패 로그에 메서드 이름, 예매 ID, 원인 메시지가 남습니다.
+- 풀과 큐가 가득 차도 예외 없이 작업을 버립니다(`AsyncConfigTest`).
+
+**한계:** 작업이 메모리 큐에만 있어서 서버가 갑자기 죽으면 기다리던 알림은 사라지고, 실패한 알림을 다시 보내지도 않습니다. 반드시 보내야 하는 알림이라면 확정과 같은 트랜잭션에서 "보낼 알림" 행을 저장하고(아웃박스), 스케줄러가 못 보낸 행을 다시 보내야 합니다. 웹훅 설계에서 이벤트를 저장한 뒤 처리한 것과 같은 방식입니다. 이번에는 알림이 빠져도 예매가 유효해서 넣지 않았습니다.
+
+#### 적용 전후 비교
+
+같은 통합 테스트(`ReservationTicketNotifierTest`, 알림 지연 2초, 토스는 mock)를 `@Async`만 떼고 한 번, 붙이고 한 번 돌렸습니다. **응답 시간**은 `confirm` 호출부터 반환까지, **작업 완료 시간**은 `confirm` 호출부터 알림 발송이 끝날 때까지입니다.
+
+| | 결제 응답 시간 | 알림 완료 시간 | 알림을 실행한 스레드 |
+|---|---|---|---|
+| 적용 전 (동기) | **2,323ms** | 2,322ms | `Test worker` (요청 스레드) |
+| 적용 후 (`@Async`) | **321ms** | 2,363ms | `notify-1` |
+
+적용 전 로그 — 알림이 요청 스레드에서 끝난 뒤에야 응답이 돌아옵니다.
+
+```
+16:15:01.776 INFO [    Test worker] NotificationClient : [Notification] 발송 완료 userId=1 elapsedMs=2007 message=[CGV] 알림영화 알림지점 1관 ...
+16:15:02.307 INFO [    Test worker] ReservationTicketNotifierTest : [측정] 결제 응답 2323ms (Test worker), 알림 완료 2322ms (Test worker)
+```
+
+적용 후 로그 — 응답은 321ms에 돌아오고, 알림은 약 2초 뒤 `notify-1`에서 끝납니다.
+
+```
+16:13:33.705 INFO [       notify-1] NotificationClient : [Notification] 발송 완료 userId=1 elapsedMs=2015 message=[CGV] 알림영화 알림지점 1관 ...
+16:13:33.706 INFO [    Test worker] ReservationTicketNotifierTest : [측정] 결제 응답 321ms (Test worker), 알림 완료 2363ms (notify-1)
+```
+
+- **응답 시간은 약 2초 줄었습니다(2,323 → 321ms).** 줄어든 만큼이 정확히 알림 지연입니다. 321ms는 승인 T1·T2 두 트랜잭션과 테스트 컨텍스트의 첫 호출 비용입니다.
+- **실제 작업 완료 시간은 줄지 않았습니다(2,322 → 2,363ms).** 비동기는 일을 빠르게 하는 것이 아니라 **회원이 기다리지 않게 하는 것**입니다. 알림은 여전히 2초 걸리고, 다른 스레드로 넘기는 비용만큼 조금 늦어집니다.
+- 적용 후 알림 스레드에서 예매를 읽으면 이미 `RESERVED`로 보입니다. 커밋 전에 실행됐다면 다른 스레드에서는 `PENDING`으로 보였을 것이므로, 커밋 뒤에 실행됐다는 증거입니다.
