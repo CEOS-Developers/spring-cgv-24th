@@ -3320,3 +3320,27 @@ A안은 바로 처리한다. 원래 요청의 T2와 겹쳐도 행 잠금 + `IN_P
 | `application.yaml`(앱·테스트) | `notification.*`. 테스트는 지연 0 |
 | 테스트 | `ReservationTicketNotifierTest`·`AsyncConfigTest`(신규), `ReservationServiceTest` 발행 검증. 전체 509개 통과 |
 | `README.md` | 「CGV에 적용 — 예매 확정 티켓 알림」 절 |
+
+## 8주차 과제 2 후속: 알림 완료 시간 분석 + 실제 결제 확인
+
+### 원인 분석 — 완료 시간이 줄지 않고 41ms 늘어난 이유
+
+- 한 JVM에서 12회 연속 측정해 "알림 시작 전까지"와 "알림 자체"로 나눴다(임시 테스트, 커밋 안 함)
+- 3번째 실행 이후 합계: 동기 2,024~2,068ms / 비동기 2,020~2,061ms. 넘기기 비용 0.2~0.5ms. 차이 없음
+- 완료 시간 = (T1 + 토스 + T2 + 커밋) + 알림 2초. 알림은 커밋 뒤에만 시작할 수 있어 비동기로 줄일 수 없는 구조
+- 41ms는 측정 방식(서로 다른 JVM의 첫 호출 1회씩), 첫 알림의 스레드 생성(21.4ms), 당시 테스트가 알림 스레드에서 한 DB 조회가 섞인 값
+
+### 개선 — core 스레드 기동 시 생성
+
+- `setPrestartAllCoreThreads(true)`. 첫 알림 넘기기 21.4ms → 3.6ms. 비용은 기동 시 스레드 2개
+
+### 실제 결제 확인
+
+- 로컬 compose + 결제 테스트 페이지, 토스 테스트 결제(퀵계좌이체) 1건. Playwright(`playwright-core` + 설치된 Chrome)로 페이지를 조작했다. 테스트 PIN은 000000
+- 요청 1,429ms(토스 승인 1,208ms) 뒤 응답, 알림은 2초 뒤 `notify-1`에서 완료. 두 스레드 로그가 같은 traceId
+- 스크린샷: `docs/images/async/payment-confirmed.png`, `payment-log.png`
+
+### 실행 중 메모
+
+- `.env`의 토스 키가 API 개별 연동 키(`test_ck_`/`test_sk_`)로 바뀌어 있어 기동 검증에서 막혔다. `.env`는 그대로 두고, 이전 결제 세션에서 쓴 문서 공용 위젯 키를 compose 덮어쓰기 파일(scratchpad, 커밋 안 함)로 넣었다
+- 메모리 부족으로 백그라운드 로그 감시가 강제 종료됐다. Gradle 데몬을 내리고, 측정이 끝난 뒤 compose 컨테이너를 내렸다
