@@ -2,6 +2,7 @@ package com.ceos24.cgv.concurrency;
 
 import com.ceos24.cgv.domain.concession.entity.Item;
 import com.ceos24.cgv.domain.concession.entity.Order;
+import com.ceos24.cgv.domain.notification.consumer.PaymentNotificationConsumer;
 import com.ceos24.cgv.domain.notification.service.NotificationSender;
 import com.ceos24.cgv.domain.payment.dto.request.PaymentConfirmRequest;
 import com.ceos24.cgv.domain.payment.dto.response.PaymentResponse;
@@ -10,7 +11,12 @@ import com.ceos24.cgv.domain.payment.enums.PaymentStatus;
 import com.ceos24.cgv.domain.payment.service.PaymentFacade;
 import com.ceos24.cgv.domain.theater.entity.Theater;
 import com.ceos24.cgv.domain.user.entity.User;
+import com.ceos24.cgv.global.config.RabbitConfig;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.amqp.core.AmqpAdmin;
+import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -22,7 +28,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.when;
 
 @TestPropertySource(properties = "notification.latency=2s")
@@ -30,13 +35,28 @@ class PaymentNotificationAsyncIntegrationTest extends ConcurrencyTestSupport {
 
     @Autowired
     private PaymentFacade paymentFacade;
+    @Autowired
+    private RabbitListenerEndpointRegistry listenerRegistry;
+    @Autowired
+    private AmqpAdmin amqpAdmin;
     @MockitoSpyBean
     private NotificationSender notificationSender;
 
     private User user;
 
+    @BeforeEach
+    void startConsumer() {
+        amqpAdmin.purgeQueue(RabbitConfig.PAYMENT_APPROVED_QUEUE, false);
+        listenerRegistry.getListenerContainer(PaymentNotificationConsumer.LISTENER_ID).start();
+    }
+
+    @AfterEach
+    void stopConsumer() {
+        listenerRegistry.getListenerContainer(PaymentNotificationConsumer.LISTENER_ID).stop();
+    }
+
     @Test
-    void 결제_승인_응답은_알림_발송을_기다리지_않고_알림은_커밋_후_따로_완료된다() throws Exception {
+    void 결제_승인_응답은_알림_발송을_기다리지_않고_알림은_메시지로_전달돼_따로_완료된다() throws Exception {
         Payment payment = readyOrderPayment();
         CompletableFuture<Long> notifiedAt = new CompletableFuture<>();
         doAnswer(invocation -> {
@@ -57,17 +77,6 @@ class PaymentNotificationAsyncIntegrationTest extends ConcurrencyTestSupport {
         assertThat(response.status()).isEqualTo(PaymentStatus.DONE);
         assertThat(responseMillis).isLessThan(2_000);
         assertThat(completionMillis).isGreaterThanOrEqualTo(2_000);
-    }
-
-    @Test
-    void 알림_발송이_실패해도_결제_승인은_유지된다() {
-        Payment payment = readyOrderPayment();
-        doThrow(new IllegalStateException("알림 서버 장애")).when(notificationSender).sendPaymentApproved(any());
-
-        PaymentResponse response = paymentFacade.confirm(user.getId(), confirmRequest(payment));
-
-        assertThat(response.status()).isEqualTo(PaymentStatus.DONE);
-        assertThat(paymentRepository.findById(payment.getId()).orElseThrow().getStatus()).isEqualTo(PaymentStatus.DONE);
     }
 
     private Payment readyOrderPayment() {

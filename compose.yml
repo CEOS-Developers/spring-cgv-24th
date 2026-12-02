@@ -7,6 +7,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
     ports:
       - "127.0.0.1:${APP_PORT:-8080}:8080"
     environment:
@@ -18,6 +20,9 @@ services:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET을 .env에 설정하세요}
       TOSS_CLIENT_KEY: ${TOSS_CLIENT_KEY:?TOSS_CLIENT_KEY를 .env에 설정하세요}
       TOSS_SECRET_KEY: ${TOSS_SECRET_KEY:?TOSS_SECRET_KEY를 .env에 설정하세요}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USERNAME: ${RABBITMQ_USERNAME:?RABBITMQ_USERNAME을 .env에 설정하세요}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD를 .env에 설정하세요}
       ADMIN_SEED_ENABLED: ${ADMIN_SEED_ENABLED:-false}
       ADMIN_LOGIN_ID: ${ADMIN_LOGIN_ID:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
@@ -59,6 +64,32 @@ services:
         max-size: 10m
         max-file: "3"
 
+  # 노드 이름이 hostname으로 정해지고 데이터 디렉터리도 노드 이름별로 나뉘므로, 컨테이너를 다시 만들어도 같은 큐 데이터를 쓰도록 hostname을 고정한다
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    hostname: rabbitmq
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Seoul
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USERNAME:?RABBITMQ_USERNAME을 .env에 설정하세요}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD를 .env에 설정하세요}
+    ports:
+      - "127.0.0.1:15672:15672"
+    mem_limit: ${RABBITMQ_MEM_LIMIT:-256m}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
   # 메트릭(app:8081)과 컨테이너 로그를 수집해 모니터링 서버로 보낸다. 실패해도 서비스에는 영향이 없도록 app과 의존 관계를 두지 않는다
   alloy:
     image: grafana/alloy:v1.21.3
@@ -87,4 +118,5 @@ services:
 
 volumes:
   mysql-data:
+  rabbitmq-data:
   alloy-data:
