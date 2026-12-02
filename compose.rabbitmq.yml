@@ -1,0 +1,32 @@
+# 로컬 학습용 RabbitMQ. 배포용 compose.yml 과 별개이며 애플리케이션은 포함하지 않는다.
+#   RABBITMQ_PASSWORD=<임의 값> docker compose -f compose.rabbitmq.yml up -d
+# 관리 화면: http://127.0.0.1:15672 (RABBITMQ_USERNAME / RABBITMQ_PASSWORD)
+# 앱은 같은 값을 RABBITMQ_USERNAME, RABBITMQ_PASSWORD 환경변수로 받고 SPRING_PROFILES_ACTIVE=rabbitmq 로 실행한다.
+services:
+  rabbitmq:
+    image: rabbitmq:4.3.8-management
+    restart: unless-stopped
+    init: true
+    ports:
+      # 외부 네트워크에 노출하지 않도록 루프백에만 연다.
+      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USERNAME:-cgv}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      start_period: 30s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  rabbitmq-data:

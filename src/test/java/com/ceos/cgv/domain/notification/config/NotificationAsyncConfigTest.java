@@ -26,7 +26,7 @@ class NotificationAsyncConfigTest {
     @Test
     void 풀이_가득_차면_호출_스레드에서_실행하지_않고_경고를_남긴_뒤_작업을_버린다() throws Exception {
         NotificationProperties properties = new NotificationProperties(
-                Duration.ZERO, new NotificationProperties.Async(1, 1, 0, Duration.ofSeconds(1)));
+                Duration.ZERO, new NotificationProperties.Async(1, 1, 0, Duration.ofSeconds(1)), null);
         ThreadPoolTaskExecutor executor = config.notificationTaskExecutor(properties);
         executor.afterPropertiesSet();
         CountDownLatch running = new CountDownLatch(1);
@@ -56,7 +56,7 @@ class NotificationAsyncConfigTest {
     @Test
     void 알림_스레드_풀은_이름_접두사와_종료_대기_설정을_갖는다() {
         NotificationProperties properties = new NotificationProperties(
-                Duration.ZERO, new NotificationProperties.Async(2, 4, 100, Duration.ofSeconds(10)));
+                Duration.ZERO, new NotificationProperties.Async(2, 4, 100, Duration.ofSeconds(10)), null);
         ThreadPoolTaskExecutor executor = config.notificationTaskExecutor(properties);
 
         assertThat(executor.getCorePoolSize()).isEqualTo(2);
