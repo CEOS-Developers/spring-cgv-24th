@@ -6,6 +6,10 @@ spring:
     properties:
       hibernate.jdbc.log.errors: false
       hibernate.jdbc.log.warnings: false
+  task:
+    execution:
+      # 알림 전용 Executor 빈이 있어도 Spring Boot 기본 applicationTaskExecutor를 유지한다.
+      mode: force
 
 springdoc:
   paths-to-match: /api/**
@@ -23,6 +27,14 @@ cgv:
     max-active: 1
     cleanup-batch-size: 100
     cleanup-delay-ms: 60000
+  notification:
+    # 외부 알림 API의 응답 지연을 Thread.sleep으로 흉내 낸다.
+    simulated-delay: 2s
+    async:
+      core-pool-size: 2
+      max-pool-size: 4
+      queue-capacity: 100
+      await-termination: 10s
   payment:
     recovery:
       approval-not-found-grace: PT30M
