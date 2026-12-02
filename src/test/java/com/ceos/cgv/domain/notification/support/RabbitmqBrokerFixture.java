@@ -7,6 +7,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.springframework.amqp.core.AmqpAdmin;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -20,6 +21,7 @@ import static org.mockito.Mockito.mockingDetails;
 public abstract class RabbitmqBrokerFixture extends DatabaseIntegrationTest {
     @Autowired protected AmqpAdmin amqpAdmin;
     @Autowired protected RabbitTemplate rabbitTemplate;
+    @Autowired protected JdbcTemplate jdbc;
     @MockitoSpyBean protected NotificationSender sender;
 
     @DynamicPropertySource
@@ -28,7 +30,9 @@ public abstract class RabbitmqBrokerFixture extends DatabaseIntegrationTest {
     }
 
     @BeforeEach
-    void purgeNotificationQueues() {
+    void resetNotificationState() {
+        jdbc.update("DELETE FROM notification_delivery");
+        jdbc.update("DELETE FROM notification_outbox");
         amqpAdmin.purgeQueue(NotificationTopology.RESERVATION_CONFIRMED_QUEUE);
         amqpAdmin.purgeQueue(NotificationTopology.DEAD_LETTER_QUEUE);
     }

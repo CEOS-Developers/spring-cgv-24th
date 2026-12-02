@@ -25,7 +25,9 @@ import java.lang.annotation.Target;
 @Tag("rabbitmq")
 @SpringBootTest(properties = {
         "spring.config.import=classpath:application-rabbitmq.yml",
-        "cgv.notification.delivery=rabbitmq"
+        "cgv.notification.delivery=rabbitmq",
+        // 운영 기본은 1초이며 테스트는 릴레이 지연이 결과 시간을 흐리지 않도록 짧게 둔다.
+        "cgv.notification.outbox.relay-delay=200ms"
 })
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 public @interface RabbitmqIntegrationTest {
