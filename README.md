@@ -26,7 +26,7 @@ CEOS 24기 백엔드 스터디 - CGV 클론 코딩 프로젝트
 | 3. 메시징 시스템 적용 | [3절](#3-메시징-시스템-적용-rabbitmq) | RabbitMQ 선택 근거, 발행과 소비, 컨슈머 중지 후 재시작 실험 |
 | 4. 안정적인 비동기 처리 | [4절](#4-안정적인-비동기-처리) | 중복 방지, 재시도와 DLQ, transactional outbox (선택 과제 포함) |
 | 5. 실행과 테스트 | [5절](#5-실행과-테스트) | 테스트 태스크, 결과 줄 확인 방법, 로컬 RabbitMQ 실행 |
-| 6. 새롭게 알게 된 점 | [6절](#6-새롭게-알게-된-점) | 구현하며 확인한 사실과 구분 정리 |
+| 6. 새롭게 알게 된 점 | [6절](#6-새롭게-알게-된-점) | 구현하며 확인한 사실, 두 차례의 리뷰 반영, 구분 정리 |
 
 ### 1. 비동기 처리 개념 정리
 
@@ -242,7 +242,7 @@ Spring Boot 4.1 공식 문서와 소스(`TaskExecutionProperties`, v4.1.1)로 �
 | 문맥 전환과 메모리 | 플랫폼 스레드마다 스택을 가집니다(`-Xss` 기본값은 플랫폼에 따라 다르고, Linux x64는 1MB, aarch64는 2MB입니다). 스레드가 코어보다 많으면 문맥 전환 비용도 늘어납니다. |
 | 하류 자원 한도 | 스레드를 늘려도 DB 커넥션 풀과 외부 API 호출 한도는 그대로입니다. 이 프로젝트의 배포 프로필은 Hikari `maximum-pool-size`가 5이고 `connection-timeout`이 10초입니다. DB를 쓰는 비동기 작업이 스레드 10개로 돌아도 커넥션 5개를 두고 경쟁하고, 요청 스레드의 커넥션까지 밀어낼 수 있습니다(7주차 1-4절). |
 | 큐 크기와 지연 | 큐가 길수록 작업이 오래 기다립니다. 처리 1초, 스레드 2개, 큐 100이면 마지막 작업은 약 50초 뒤에 시작합니다. 대기 작업은 메모리도 씁니다. 큐 길이는 허용 가능한 지연에서 거꾸로 정합니다. |
-| 종료 | 작업이 큐에 남은 채 서버가 내려가면 유실됩니다. `waitForTasksToCompleteOnShutdown`과 대기 시간을 정하고, 배포 프로필의 `server.shutdown: graceful`(`timeout-per-shutdown-phase: 20s`) 안에 끝나도록 맞춥니다. Boot 기본값은 기다리지 않습니다. |
+| 종료 | 작업이 큐에 남은 채 프로세스가 끝나면 유실됩니다. `waitForTasksToCompleteOnShutdown`과 대기 시간을 정하되, 이 대기는 웹 서버의 graceful 단계(`timeout-per-shutdown-phase: 20s`) 뒤에 시작하므로 둘을 더한 시간이 컨테이너 종료 유예(`stop_grace_period`)보다 짧아야 합니다(2-4절). Boot 기본값은 기다리지 않습니다. |
 | 관측 | 활성 스레드 수, 큐 길이, 거절 횟수를 로그나 지표로 남겨야 크기를 조정할 근거가 생깁니다. |
 
 가상 스레드(Java 21)는 대안이지만 만능이 아닙니다.
@@ -356,10 +356,16 @@ public void onReservationConfirmed(ReservationConfirmedEvent event) {
 | `queueCapacity` | 100 | 유한한 큐입니다. 무제한이면 `maxPoolSize`가 무의미하고 메모리가 늘어납니다(1-6, 1-8절). |
 | `maxPoolSize` | 4 | 큐가 가득 찬 뒤에만 늘어나는 여유분입니다. 동시에 받는 작업은 최대 104건입니다(계산). |
 | 스레드 이름 | `notification-` | 로그와 스레드 덤프에서 구분합니다. 테스트가 이 접두사로 실행 스레드를 확인합니다. |
-| 종료 | 작업 대기, 최대 10초 | 배포 프로필의 graceful 종료(20초) 안에서 진행 중인 알림을 마무리합니다. |
+| 종료 | 작업 대기, 최대 10초 | 큐에 남은 알림을 마저 처리하며 최대 10초 기다립니다. 이 대기는 graceful 종료(20초)가 끝난 뒤에 시작합니다(아래). |
 | 거절 정책 | 로그 남기고 버림 | 아래 설명 |
 
 값은 판단이고 부하 측정으로 정한 것이 아닙니다. 1-9절의 식을 적용하려면 외부 API의 대기와 계산 비율, 호출 한도가 필요합니다.
+
+종료할 때의 순서입니다(판단. spring-context 7.0.9의 `ExecutorConfigurationSupport` 소스로 확인했고 실제 종료를 재현하지는 않았습니다).
+
+- `waitForTasksToCompleteOnShutdown=true`이면 컨텍스트가 닫힐 때 이 풀의 라이프사이클 정지를 건너뛰고(late shutdown), `shutdown()`은 빈이 소멸할 때 부릅니다.
+- 그래서 풀의 최대 10초 대기는 웹 서버의 graceful 단계(`timeout-per-shutdown-phase: 20s`)가 끝난 뒤에 시작합니다. 최악의 경우 약 20초 + 10초 = 30초이고(계산), 배포 `compose.yml`의 `stop_grace_period: 30s`와 같은 크기입니다.
+- 10초 안에 끝나지 않으면 Spring은 경고 로그(`Timed out while waiting for executor`)만 남기고 컨텍스트를 계속 닫습니다. 큐에 남은 알림이 사라지는지는 그 뒤 프로세스가 실제로 언제 끝나느냐에 달려 있습니다.
 
 거절 정책을 `CallerRunsPolicy`로 두지 않은 이유입니다(1-7절).
 
@@ -401,12 +407,12 @@ flowchart TD
 
 | 구분 | 응답 시간 | 알림 완료 시각 | 발송 스레드 |
 | --- | --- | --- | --- |
-| 적용 전 기준선(동기) | 1535 ms | 1532 ms | `Test worker` |
-| 적용 후(비동기) | 34 ms | 1537 ms | `notification-1` |
+| 적용 전 기준선(동기) | 1524 ms | 1523 ms | `Test worker` |
+| 적용 후(비동기) | 29 ms | 1540 ms | `notification-1` |
 
 ```text
-[notification-timing] mode=sync responseMs=1535 notificationCompletedMs=1532 thread=Test worker
-[notification-timing] mode=async responseMs=34 notificationCompletedMs=1537 thread=notification-1
+[notification-timing] mode=sync responseMs=1524 notificationCompletedMs=1523 thread=Test worker
+[notification-timing] mode=async responseMs=29 notificationCompletedMs=1540 thread=notification-1
 ```
 
 측정 방법입니다.
@@ -416,14 +422,15 @@ flowchart TD
 - `PaymentIntegrationFixture.approve`가 실제 결제 승인 흐름을 호출하고, 토스 호출은 `PaymentGateway` 목이 즉시 돌려줍니다. 실제 네트워크 지연은 포함하지 않으며, 포함하면 두 방식에 똑같이 더해집니다.
 - `NotificationTimingFixture`가 실제 `SimulatedNotificationSender`를 spy로 감싸 `send`가 끝난 `System.nanoTime()`과 스레드 이름을 기록합니다.
 - 기준선은 적용 전 코드가 아니라, `@TestBean`으로 `notificationTaskExecutor`만 `SyncTaskExecutor`로 바꾼 대조군입니다. 이벤트, 리스너, `@Async` 선언은 같습니다.
-- 값은 합쳐진 `week8` 브랜치에서 전체 테스트를 다시 돌려 얻었습니다(5절). 조건마다 한 번씩 잰 값이고 실행할 때마다 수십 ms씩 달라집니다.
+- 값은 합쳐진 `week8`(`fc085f5`)에서 전체 테스트를 다시 돌려 얻었습니다(5절). 조건마다 한 번씩 잰 값이고 실행할 때마다 수십 ms씩 달라집니다.
+- 응답이 알림을 기다리지 않는다는 점은 시간이 아니라 래치로 확인합니다. `알림_발송이_끝나지_않아도_결제_응답은_먼저_돌아온다`가 발송을 래치로 막아 둔 채 응답과 `RESERVED` 상태를 확인하고, 래치를 풀면 발송이 끝나는지 봅니다(결정적, 테스트 통과, H2). 위 값을 내는 테스트는 값을 출력만 하고, 부하에 따라 실패할 수 있던 `응답 시간 < 1500 ms` 상한 단언은 뺐습니다(동기 기준선의 `>= 1500 ms` 하한은 남김).
 
 해석입니다.
 
-- 동기는 응답이 알림 지연(1500 ms)만큼 늦어져, 알림이 끝나자마자 응답이 돌아옵니다(1532 ms와 1535 ms).
-- 비동기는 응답이 34 ms에 돌아오고, 알림은 그 뒤 약 1.5초 시점에 다른 스레드에서 끝납니다. 응답 시간이 약 1.5초 줄었고 이는 알림 지연과 같은 크기입니다.
-- 알림 자체가 빨라진 것은 아닙니다. 완료 시각은 1537 ms와 1532 ms로 거의 같습니다. 비동기는 작업을 빠르게 만들지 않고, 기다리는 주체를 응답 스레드에서 알림 스레드로 옮깁니다.
-- 한 번씩 잰 값이라 평균이나 분포는 말할 수 없습니다. 34 ms 같은 작은 값은 실행마다 크게 달라질 수 있어 "약 1.5초 줄었다"는 크기만 의미를 둡니다.
+- 동기는 응답이 알림 지연(1500 ms)만큼 늦어져, 알림이 끝나자마자 응답이 돌아옵니다(1523 ms와 1524 ms).
+- 비동기는 응답이 29 ms에 돌아오고, 알림은 그 뒤 약 1.5초 시점에 다른 스레드에서 끝납니다. 응답 시간이 약 1.5초 줄었고 이는 알림 지연과 같은 크기입니다.
+- 알림 자체가 빨라진 것은 아닙니다. 완료 시각은 1540 ms와 1523 ms로 거의 같습니다. 비동기는 작업을 빠르게 만들지 않고, 기다리는 주체를 응답 스레드에서 알림 스레드로 옮깁니다.
+- 한 번씩 잰 값이라 평균이나 분포는 말할 수 없습니다. 같은 비동기 테스트의 응답이 리뷰 반영 전 전체 실행에서는 34 ms, 반영 뒤에는 29 ms였듯 작은 값은 실행마다 달라지므로 "약 1.5초 줄었다"는 크기만 의미를 둡니다.
 - 판단: 동기 방식은 응답 지연 외의 위험도 있습니다. Spring은 `AFTER_COMMIT` 리스너를 커밋 직후 `afterCompletion` 콜백에서 호출하고, 트랜잭션 자원 정리는 그 뒤에 합니다. spring-tx 7.0.9의 `AbstractPlatformTransactionManager.processCommit`이 `triggerAfterCommit`, `triggerAfterCompletion`, `cleanupAfterCompletion` 순서로 부르는 것을 바이트코드로 확인했습니다. 그래서 동기라면 요청 스레드가 `sleep` 동안 DB 커넥션을 쥐고 있을 수 있고, 풀 5개 환경에서는 7주차 1-4절의 고갈 위험이 될 수 있다고 봅니다. 연결이 실제로 반환되는 시점은 JPA 구현과 설정에 따라 달라지고 이번 테스트에서 커넥션 사용은 측정하지 않았으므로 확정하지 않습니다.
 
 재현 명령입니다. Gradle은 기본 설정에서 테스트의 표준 출력을 콘솔에 보여 주지 않아 `-i`를 붙이고 해당 줄만 걸러 봅니다. 이 명령으로 위 두 줄이 나오는 것을 확인했습니다. 전체 실행 방법은 5절에 있습니다.
@@ -433,17 +440,17 @@ flowchart TD
   --tests '*ReservationNotificationSyncBaselineIntegrationTest' -i 2>&1 | grep notification-timing
 ```
 
-2단계에서 추가한 테스트는 알림 설정, 속성, 리스너 통합, 기준선, 결제 통합(이벤트 1회 발행과 롤백 시 미발송) 11개입니다. 전체 통과 수는 5절에 정리합니다.
+2단계에서 추가한 테스트는 알림 설정, 속성, 리스너 통합(응답이 먼저 돌아오는지 보는 래치 테스트 포함), 기준선, 결제 통합(이벤트 1회 발행과 롤백 시 미발송) 12개입니다. 전체 통과 수는 5절에 정리합니다.
 상태는 구현 완료, 테스트 통과(H2), 측정 결과입니다.
 
 #### 2-7. 한계와 3절로 이어지는 문제
 
 | 한계 | 원인 | 결과 |
 | --- | --- | --- |
-| 재시작과 크래시에서 유실 | 작업 큐가 JVM 메모리에만 있습니다. | 커밋 직후 서버가 죽으면 예매는 `RESERVED`인데 알림은 사라집니다. 정상 종료도 최대 10초만 기다립니다. 큐 100건에 지연 2초, 스레드 2개면 이론상 약 100초가 걸려 남은 건은 유실됩니다(계산). |
+| 재시작과 크래시에서 유실 | 작업 큐가 JVM 메모리에만 있습니다. | 커밋 직후 서버가 죽으면 예매는 `RESERVED`인데 알림은 사라집니다. 정상 종료는 큐의 작업을 마저 처리하며 최대 10초 기다립니다. 큐 100건에 지연 2초, 스레드 2개면 처리에 이론상 약 100초가 걸려(계산) 대기가 끝나도 남을 수 있고, 남은 건은 프로세스가 실제로 끝날 때 사라집니다(2-4절). |
 | 재시도 없음 | 핸들러가 로그만 남깁니다. | 일시적인 외부 장애도 영구 유실입니다. |
 | 큐 포화 시 버림 | 최대 104건을 넘기면 거절합니다. | 결제 응답은 지키지만 알림은 버려집니다. |
-| 관측이 로그뿐 | 큐 길이와 거절 횟수 지표가 없습니다. | 풀 크기를 조정할 근거가 로그 집계에 의존합니다(1-9절). |
+| 거절 지표 없음 | Boot 자동 구성이 `notificationTaskExecutor`의 `executor.queued` 같은 풀 지표를 이미 등록하지만(`TaskExecutorMetricsAutoConfiguration` 소스 확인, 값을 읽어 보지는 않았습니다) 거절 횟수 카운터는 없습니다. | 거절은 `notification_rejected` 로그로만 셀 수 있습니다(1-9절). |
 
 네 줄 모두 "알림을 보낼 책임을 메모리 위의 스레드 풀이 혼자 진다"는 한 가지 원인에서 나옵니다.
 3절은 메시지를 브로커에 저장해 재시작과 실패를 견디게 하고, 4절은 중복 처리, 재시도, 커밋과 발행의 정합성(outbox)을 다룹니다.
@@ -485,7 +492,7 @@ flowchart LR
   X --> Q[("queue reservation-confirmed")]
   Q --> C["Consumer"]
   C -.->|"재시도 소진"| DX{{"exchange cgv.notification.dlx"}}
-  Q -.->|"거절, requeue=false"| DX
+  Q -.->|"복구기 실패 시 거절, requeue=false"| DX
   DX -->|"reservation.confirmed.dlq"| DQ[("queue reservation-confirmed.dlq")]
 ```
 
@@ -500,16 +507,30 @@ flowchart LR
 
 | 스위치 | 기본값 | 효과 |
 | --- | --- | --- |
-| `cgv.notification.delivery` | `async` | `rabbitmq`일 때만 브로커 관련 빈이 생깁니다(`@ConditionalOnRabbitmqDelivery`). 배포용 `compose.yml`은 바꾸지 않았고 async로 동작합니다. |
+| `cgv.notification.delivery` | `async` | `rabbitmq`일 때만 이 프로젝트의 RabbitMQ 빈(토폴로지, 발행자, 컨슈머, outbox, 복구기, 기동 검증)이 생깁니다(`@ConditionalOnRabbitmqDelivery`). 배포용 `compose.yml`은 바꾸지 않았고 async로 동작합니다. |
 | `cgv.notification.consumer.enabled`, `auto-startup` | `true` | enabled=false면 컨슈머 빈이 없어 발행만 하는 인스턴스가 됩니다. auto-startup=false면 만들되 기동 때 시작하지 않습니다. |
 | `management.health.rabbit.enabled` | `false` | `spring-boot-starter-amqp`가 있어도 브로커가 없는 async 모드와 배포 환경의 헬스 체크가 DOWN이 되지 않게 끕니다. `rabbitmq` 프로필에서 켭니다. |
+
+`async`에서도 Boot 자동 구성의 Rabbit 인프라 빈(`CachingConnectionFactory`, `RabbitTemplate`, `RabbitAdmin`, 리스너 팩터리)은 만들어집니다. 이 빈들은 연결을 요청받기 전까지 놀고 있을 뿐이고 이 프로젝트의 빈은 없어서, 브로커에 연결하지 않습니다(코드 구조와, 브로커 없이 도는 `test` 태스크로 확인).
+
+전달 방식은 한 곳에서 판정합니다. `NotificationDeliveryMode.resolve`가 `Binder`로 속성을 enum에 바인딩하고, async 리스너와 rabbitmq 빈의 조건(`@ConditionalOnNotificationDelivery`)이 모두 이 결과를 씁니다.
+`rabbit-mq`나 `RABBITMQ` 같은 관대한 표기도 두 조건이 같은 값으로 읽고, 알 수 없는 값은 기동 때 실패합니다. 리뷰에서 지적된 문제는 문자열 비교(`havingValue`) 조건이 `rabbit-mq`를 어느 쪽으로도 인식하지 못해 async 리스너와 outbox writer가 둘 다 꺼진다는 것이었습니다. `NotificationDeliveryConditionTest`가 다섯 가지 표기를 확인합니다.
+
+`rabbitmq` 방식은 `rabbitmq` 프로필의 Boot 설정에 기댑니다. 프로필 없이 `cgv.notification.delivery=rabbitmq`만 주면 outbox 빈은 생기지만 Boot는 기본값(confirm 없음, 리스너 재시도 꺼짐)으로 동작해, 릴레이가 같은 행을 계속 재발행하거나 `FAILED`로 만듭니다. 그래서 `NotificationRabbitSettingsVerifier`가 기동할 때 다음 중 어긋난 것을 모두 모아 `IllegalStateException`으로 실패시킵니다(`NotificationRabbitSettingsVerifierTest`로 확인, 브로커 없음).
+
+- `publisher-confirm-type`이 `correlated`이고 `publisher-returns`, `template.mandatory`가 `true`
+- 리스너 재시도(`retry.enabled`)가 `true`
+- 비밀번호가 비어 있지 않고, 해석되지 않은 `${...}` 문자열이 아님. 환경변수가 없으면 Boot 바인더가 `${RABBITMQ_PASSWORD}`를 그대로 바인딩해 브로커 인증 실패로만 드러나기 때문입니다. 값은 오류 메시지에 담지 않습니다.
 
 접속 정보는 환경변수(`RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USERNAME`, `RABBITMQ_PASSWORD`)로만 받고 비밀번호에는 기본값을 두지 않았습니다. 로컬 브로커는 `compose.rabbitmq.yml`(`rabbitmq:4.3.8-management`)로 띄우며, 실행 방법은 5절에 있습니다.
 새 테이블 2개(`notification_outbox`, `notification_delivery`)는 배포 프로필의 `ddl-auto: update`가 만들고, 수동 관리 DB용 SQL은 `src/main/resources/db/manual/week-08-notification.sql`에 있습니다.
 
+`compose.rabbitmq.yml`은 `hostname: cgv-rabbitmq`로 노드 이름을 고정합니다. RabbitMQ는 데이터 디렉터리를 노드 이름(`rabbit@<호스트 이름>`)별로 나누는데, hostname이 없으면 컨테이너를 다시 만들 때마다 이름이 컨테이너 id로 바뀌어 같은 볼륨을 붙여도 이전 큐와 메시지가 보이지 않습니다.
+임시 compose 프로젝트에서 재현했습니다(측정 결과). 고정 전에는 노드가 `rabbit@793901ceb82b`에서 `rabbit@3402a2b3cec0`으로 바뀌고 큐 조회가 404였고, 고정 뒤에는 `rabbit@cgv-rabbitmq` 그대로이고 큐 조회가 200(메시지 1건)이었습니다. 이 설정을 넣기 전에 만든 볼륨의 데이터는 새 노드 이름으로 옮겨지지 않습니다.
+
 #### 3-3. Producer와 Consumer
 
-Producer는 `ReservationNotificationPublisher`이고 4절의 릴레이가 호출합니다. 성공은 "confirm이 ack이고 라우팅 실패로 돌아온 메시지도 없다"일 때뿐입니다.
+Producer는 `ReservationNotificationPublisher`이고 4절의 릴레이가 호출합니다. 성공은 "confirm이 ack이고 라우팅 실패로 돌아온 메시지도 없다"일 때뿐이고, 실패는 성격(`NotificationPublishFailure`)을 붙여 던집니다(4-3절).
 
 ```java
 CorrelationData correlation = new CorrelationData(message.eventId());
@@ -519,8 +540,8 @@ rabbitTemplate.convertAndSend(EXCHANGE, RESERVATION_CONFIRMED_ROUTING_KEY, messa
     return amqp;
 }, correlation);
 Confirm confirm = correlation.getFuture().get(confirmTimeout, MILLISECONDS);   // 기본 5초
-if (!confirm.ack()) throw new NotificationPublishException(...);
-if (correlation.getReturned() != null) throw new NotificationPublishException(...);  // 큐가 없어 돌아옴
+if (!confirm.ack()) throw nack(...);                                              // BROKER_UNAVAILABLE
+if (correlation.getReturned() != null) throw new NotificationPublishException(...);  // PERMANENT. 큐가 없어 돌아옴
 ```
 
 Consumer는 `ReservationNotificationConsumer`입니다. 정상 종료하면 Spring이 ack하고, 예외를 던지면 재시도 설정을 따릅니다.
@@ -533,7 +554,7 @@ public void consume(ReservationNotificationMessage message) {
 }
 ```
 
-메시지는 `ReservationNotificationMessage(eventId, reservationId, userId, confirmedAt)` record입니다. 이름과 이메일은 담지 않고 ID만 보냅니다.
+메시지는 `ReservationNotificationMessage(eventId, reservationId, userId, confirmedAt)` record입니다. 이름과 이메일은 담지 않고 ID만 보내고, `eventId`는 정규 UUID 문자열만 받습니다(4-1절).
 강의의 "메시지를 지키는 다섯 지점"에 이 프로젝트의 설정을 맞추면 다음과 같습니다.
 
 | 지점 | 장치 | 이 프로젝트 | 확인 |
@@ -542,7 +563,7 @@ public void consume(ReservationNotificationMessage message) {
 | 라우팅 | mandatory, returns | `template.mandatory: true`, `publisher-returns: true`, 돌아온 메시지는 실패 처리 | 바인딩을 지우고 발행하면 `NotificationPublishException` |
 | 저장 | durable, persistent | `QueueBuilder.durable`, `MessageDeliveryMode.PERSISTENT` | 수신한 메시지가 `PERSISTENT`. 브로커 재시작은 시험하지 않음 |
 | 받기 | ack, prefetch | `acknowledge-mode: auto`, `prefetch: 1`, `concurrency: 1` | 3-5절 실험 |
-| 계속 실패 | 재시도 제한과 DLX | `max-retries: 2`, `default-requeue-rejected: false`, DLQ | 4-2절 실험 |
+| 계속 실패 | 재시도 제한과 DLX | `max-retries: 2`(총 3회 시도), 복구기의 DLX 재발행, DLQ. `default-requeue-rejected: false`는 복구기가 실패했을 때의 대체 경로 | 4-2절 실험 |
 
 #### 3-4. 발행부터 완료까지의 흐름
 
@@ -573,21 +594,22 @@ sequenceDiagram
 | 승인 트랜잭션 | DB `notification_outbox` | 롤백이면 outbox 행도 없습니다. 커밋됐다면 서버가 멈춰도 행이 남아 릴레이가 이어서 발행합니다. |
 | 릴레이 발행 | 브로커 큐(디스크) | confirm을 못 받으면 행이 PENDING으로 남고 백오프 뒤 재시도합니다. |
 | 컨슈머 처리 중 | 큐의 Unacked | ack 전에 연결이 끊기면 브로커가 다시 전달합니다. |
-| 발송 후 | `notification_delivery` | 발송 뒤 이력 저장 전에 멈추면 재전달 때 한 번 더 발송됩니다(4-1절 한계). |
+| 발송 후 | `notification_delivery` | 발송 뒤 이력 저장 전에 멈추거나 저장이 실패하면 재전달 때 한 번 더 발송될 수 있습니다(4-1절 한계). 저장 실패는 재시도하지 않고 ack합니다. |
 
 릴레이는 브로커를 기다리는 동안 DB 트랜잭션을 열지 않고, 발행이 끝난 뒤 행마다 짧은 트랜잭션으로 결과를 기록합니다(7주차 1-4절의 커넥션 점유를 피하려는 구성입니다).
 2절과 달라진 응답 경로는 승인 트랜잭션에 INSERT 한 번이 추가된 것뿐이고, 응답 경로에서 브로커에 접속하지 않습니다(코드 구조 확인. 브로커를 내려놓고 시험하지는 않았습니다).
 
 #### 3-5. Consumer를 멈췄다가 다시 시작하는 실험
 
-`ReservationNotificationConsumerRestartIntegrationTest`(실제 RabbitMQ 컨테이너와 H2)는 리스너 컨테이너를 `stop()`하고, 메시지 3건을 발행해 큐의 ready 메시지가 3이 되면 `send` 호출이 0회인지 확인합니다. 그다음 `start()`해서 `send`가 3회 호출되고 큐가 비는 것을 확인합니다.
+`ReservationNotificationConsumerRestartIntegrationTest`(실제 RabbitMQ 컨테이너와 H2)는 리스너 컨테이너를 `stop()`하고, 메시지 3건을 발행해 큐의 ready 메시지가 3이 되면 `send` 호출이 0회인지 확인합니다. 그다음 `start()`해서 처리 이력 3행이 커밋될 때까지 기다린 뒤 `send`가 3회 호출됐고 큐가 비는 것을 확인합니다.
 
 ```text
-[consumer-restart] queuedWhileStopped=3 processedAfterRestart=3 restartToCompletedMs=111
+[consumer-restart] queuedWhileStopped=3 processedAfterRestart=3 historyRows=3 restartToHistoryCommittedMs=47
 ```
 
 멈춰 있는 동안 메시지 3건은 큐에 그대로 있었고, 다시 시작하자 3건 모두 처리됐습니다(측정 결과, 테스트 통과).
-`restartToCompletedMs`는 발송 지연 0 ms 설정에서 3건을 처리한 시간이라 전달 오버헤드에 가깝습니다.
+`restartToHistoryCommittedMs`는 `start()`를 부른 뒤 `notification_delivery`에 이력 3행이 커밋돼 조회될 때까지의 시간입니다. 발송 지연 0 ms 설정이라 전달 오버헤드에 가깝고, 10 ms 간격으로 조회하므로 그만큼의 오차가 있습니다.
+처음에는 Mockito가 센 `send` 진입 횟수를 기다렸는데, 이는 처리 완료(이력 커밋과 ack)를 증명하지 않습니다. 컨슈머가 이력을 저장한 뒤 ack하므로 커밋된 이력 행 수를 기다리도록 바꿨습니다.
 
 왜 기다릴 수 있었는지입니다.
 
@@ -595,7 +617,7 @@ sequenceDiagram
 - ack 시점이 처리 완료 뒤입니다. 리스너가 끝나기 전까지 메시지는 Unacked로 남아, 처리 중 컨슈머가 죽어도 다시 전달됩니다(Unacked 상태를 관찰하지는 않았습니다).
 - durable 큐와 persistent 메시지는 브로커 재시작에도 남도록 한 설정입니다. 이 실험은 브로커를 재시작하지 않았으므로 설정을 확인한 것이고 실험한 것은 아닙니다.
 
-`ReservationNotificationConsumerAutoStartupIntegrationTest`는 `auto-startup=false`로 기동한 컨텍스트에 2건을 발행해 큐에 쌓인 것을 확인하고, 컨테이너를 시작하면 2건이 처리되고 이력 2행이 남는 것을 확인합니다.
+`ReservationNotificationConsumerAutoStartupIntegrationTest`는 `auto-startup=false`로 기동한 컨텍스트에 2건을 발행해 큐에 쌓인 것을 확인하고, 컨테이너를 시작한 뒤 이력 2행이 커밋될 때까지 기다려 발송이 2건인지 확인합니다.
 
 #### 3-6. 응답 시간
 
@@ -603,20 +625,21 @@ sequenceDiagram
 
 | 방식 | 응답 시간 | 알림 완료 시각 | 발송 스레드 |
 | --- | --- | --- | --- |
-| 동기 기준선(2절) | 1535 ms | 1532 ms | `Test worker` |
-| async 스레드 풀(2절) | 34 ms | 1537 ms | `notification-1` |
-| RabbitMQ, 커밋 직후 직접 발행(3단계 중간 구현) | 118 ms | 1639 ms | 기록 없음 |
-| RabbitMQ, outbox와 릴레이(최종) | 44 ms | 1628 ms | `reservationNotificationConsumer-1` |
+| 동기 기준선(2절) | 1524 ms | 1523 ms | `Test worker` |
+| async 스레드 풀(2절) | 29 ms | 1540 ms | `notification-1` |
+| RabbitMQ, 커밋 직후 직접 발행(3단계 중간 구현) | 59 ms | 1577 ms | `reservationNotificationConsumer-1` |
+| RabbitMQ, outbox와 릴레이(최종) | 33 ms | 1704 ms | `reservationNotificationConsumer-1` |
 
 ```text
-[notification-timing] mode=rabbitmq responseMs=44 notificationCompletedMs=1628 thread=reservationNotificationConsumer-1
+[notification-timing] mode=rabbitmq responseMs=33 notificationCompletedMs=1704 thread=reservationNotificationConsumer-1
 ```
 
-- 3행(118 ms, 1639 ms)은 3단계 커밋(구현 `7fc024c`, 측정 테스트 `d7e410d`)을 실행했을 때 잰 값입니다. 4단계에서 그 구현을 outbox로 바꿔 합쳐진 브랜치에서는 다시 잴 수 없었습니다. 나머지 세 행은 합쳐진 브랜치에서 전체 테스트를 다시 돌려 얻은 값입니다.
-- 응답은 알림 지연(1500 ms)보다 훨씬 짧고, 알림은 브로커를 거쳐 컨슈머 스레드에서 끝납니다(테스트가 `sentBeforeReturn=false`와 스레드 이름 접두사도 확인).
-- 알림 완료는 async보다 약 90 ms 늦습니다(1628 ms와 1537 ms). 릴레이 대기, 발행과 confirm, 컨슈머 전달, 이력 조회가 더해진 값으로 보지만 구간별로 재지는 않았습니다(판단).
-- 이 테스트는 릴레이 주기를 200 ms로 줄였습니다. 기본값은 1초라 운영 설정에서는 최대 약 1초가 더 붙습니다(계산).
-- 조건마다 한 번씩 잰 값이라 34, 44, 118 ms의 차이는 워밍업과 실행 순서에 가려질 수 있어 outbox INSERT의 비용으로 해석하지 않습니다.
+- 3행(59 ms, 1577 ms)은 합쳐진 브랜치가 아니라 3단계 측정 테스트 커밋 `d7e410d`(구현 `7fc024c` 포함)를 별도 작업 트리에서 `rabbitmqTest`로 다시 돌려 얻은 값입니다. 로그와 결과 XML은 로컬에 보관했고 저장소에는 없습니다. 처음 정리할 때는 이 행의 로그가 남아 있지 않아 이번에 다시 쟀습니다. 나머지 세 행은 합쳐진 `fc085f5`에서 전체 테스트를 다시 돌려 얻은 값입니다.
+- 응답은 알림 지연(1500 ms)보다 훨씬 짧고, 알림은 브로커를 거쳐 컨슈머 스레드에서 끝납니다(테스트가 스레드 이름 접두사를 확인).
+- 응답이 먼저 돌아오는지는 시간이 아니라 래치로 확인합니다. 컨슈머 쪽 발송을 막은 채 응답과 `RESERVED`를 확인하고 래치를 풀면 outbox `PUBLISHED`와 이력 1행으로 끝나는 테스트가 따로 있습니다(결정적, 테스트 통과). 시간을 재는 테스트는 값을 출력만 하고 `< 1500 ms` 상한 단언은 뺐습니다.
+- 알림 완료는 async보다 약 160 ms 늦습니다(1704 ms와 1540 ms). 릴레이 대기(이 테스트는 200 ms 주기), 발행과 confirm, 컨슈머 전달, 이력 조회가 더해진 값으로 보지만 구간별로 재지는 않았습니다(판단).
+- 이 테스트는 릴레이 주기를 200 ms로 줄였습니다. 기본값은 1초라 발행이 빠를 때는 운영 설정에서 최대 약 1초가 더 붙고, 앞 주기가 느리면 그만큼 더 붙습니다(계산. 4-5절).
+- 조건마다 한 번씩 잰 값이라 29, 33, 59 ms의 차이는 워밍업과 실행 순서에 가려질 수 있습니다. 직접 발행(59 ms)이 outbox(33 ms)보다 느리게 나온 것도 outbox INSERT의 비용으로 해석하지 않습니다.
 - 알림을 빠르게 만든 것이 아니라 응답 밖으로 옮기면서 서버가 멈춰도 남게 한 것입니다. 늦어지는 만큼을 내구성과 맞바꿨습니다(판단).
 
 ### 4. 안정적인 비동기 처리
@@ -626,7 +649,7 @@ sequenceDiagram
 | 질문 | 위치 | 적용한 개선 |
 | --- | --- | --- |
 | 같은 메시지가 두 번 오면 | 4-1 | 처리 이력 테이블과 유니크 키 (중복 방지) |
-| Consumer 처리 중 예외가 나면 | 4-2 | 재시도 3회 후 예외 헤더와 함께 DLQ |
+| Consumer 처리 중 예외가 나면 | 4-2 | 총 3회 시도(재시도 2회) 후 예외 헤더와 함께 DLQ |
 | 롤백되거나 커밋 직후 발행이 실패하면 | 4-3, 4-4 | Transactional Outbox와 릴레이 (선택 과제) |
 
 #### 4-1. 같은 메시지가 두 번 오면
@@ -643,13 +666,25 @@ sequenceDiagram
 | DLQ 재처리 | 사람이 DLQ 메시지를 원래 exchange로 다시 보내면 이미 처리된 이벤트일 수 있습니다(재처리 도구는 아직 없습니다). |
 
 개선입니다. 승인 트랜잭션에서 이벤트마다 `eventId`(UUID)를 만들어 outbox와 AMQP `messageId`에 같은 값을 실었고, 컨슈머는 `notification_delivery`(`event_id` 유니크)로 걸러냅니다.
+`eventId`는 정규 UUID 문자열(36자)만 받습니다. 이력 열이 36자라 더 긴 값은 발송은 되고 저장만 실패하기 때문에, 발송하기 전인 메시지 생성 단계(`ReservationNotificationMessage`)에서 거절합니다.
 
 ```java
-if (repository.existsByEventId(message.eventId())) { return DUPLICATE_SKIPPED; }   // 로그 notification_duplicate_skipped
-sender.send(...);                                          // 외부 호출은 DB 트랜잭션 밖
-try { repository.saveAndFlush(NotificationDelivery.sent(...)); }
-catch (DataIntegrityViolationException e) { return DUPLICATE_SKIPPED; }   // 유니크 충돌도 중복으로 본다
+if (repository.existsByEventId(message.eventId())) { return SKIPPED_DUPLICATE; }   // 로그 notification_duplicate_skipped
+sender.send(...);                      // 외부 호출은 DB 트랜잭션 밖. 실패하면 예외를 올려 재시도 대상이 된다
+try { repository.saveAndFlush(NotificationDelivery.sent(...)); return SENT; }
+catch (DataIntegrityViolationException e) { /* 같은 이력이 실제로 있으면 SENT_HISTORY_CONFLICT, 없으면 SENT_UNRECORDED */ }
+catch (RuntimeException e) { return SENT_UNRECORDED; }   // ERROR notification_sent_unrecorded 뒤 정상 반환(ack)
 ```
+
+발송이 성공한 뒤의 이력 저장 실패는 재시도나 DLQ로 보내지 않고 로그만 남겨 ack합니다. 예외를 올리면 컨슈머 재시도가 같은 알림을 다시 발송하고, 재시도를 다 쓰면 이미 나간 알림이 DLQ로 가기 때문입니다.
+처음 구현은 `DataIntegrityViolationException`이면 모두 중복으로 보고 정상 반환해서, 길이 초과 같은 저장 실패도 이력 없이 조용히 넘어갔습니다(리뷰에서 지적).
+
+| 결과 | 상황 | 로그 |
+| --- | --- | --- |
+| `SENT` | 발송하고 이력도 저장했습니다. | |
+| `SKIPPED_DUPLICATE` | 발송 전에 같은 `eventId`의 이력이 있어 발송하지 않았습니다. | INFO `notification_duplicate_skipped` |
+| `SENT_HISTORY_CONFLICT` | 발송 뒤 INSERT가 유니크 제약에 걸렸고 같은 이력이 실제로 있습니다. 다른 곳이 먼저 기록했으므로 알림이 두 번 나갔을 수 있습니다. | WARN `notification_sent_history_conflict` |
+| `SENT_UNRECORDED` | 발송했지만 이력을 저장하지 못했습니다. 길이 초과 같은 다른 무결성 위반, DB 오류, 커넥션 획득 실패가 여기에 속합니다. | ERROR `notification_sent_unrecorded` |
 
 검증입니다. `NotificationReliabilityRabbitIntegrationTest`가 같은 `eventId`의 메시지를 3번 발행해 최종 데이터를 확인합니다. 이 테스트는 릴레이를 끄고 발행자로 큐에 직접 넣어 컨슈머 쪽만 봅니다(테스트 통과, 실제 RabbitMQ와 H2).
 
@@ -658,14 +693,22 @@ catch (DataIntegrityViolationException e) { return DUPLICATE_SKIPPED; }   // 유
 ```
 
 - 발송 호출 1회, 처리 이력 1행, DLQ 0건이고 `notification_duplicate_skipped`(`stage=history_exists`) 로그가 2건 남습니다.
-- 존재 확인은 평소의 중복을 싸게 거르고, 유니크 제약은 컨슈머를 늘렸을 때의 경쟁을 막는 마지막 장치입니다. 이 충돌 경로는 `NotificationDeliveryServiceIntegrationTest`가 확인합니다.
+- 존재 확인은 평소의 중복을 싸게 거르고, 유니크 제약은 컨슈머를 늘렸을 때의 경쟁을 막는 마지막 장치입니다. 위 결과 분류는 `NotificationDeliveryServiceTest`(저장소 목)와 `NotificationDeliveryServiceIntegrationTest`(H2)가 확인합니다.
+
+발송 뒤 이력 저장이 실패하는 경우도 실제 RabbitMQ로 확인합니다. 이 예매 번호의 이력 INSERT만 DB가 거절하게 제약을 걸고 메시지를 한 번 발행합니다(테스트 통과, 측정 결과).
+발송 1회, 이력 0행이고 ERROR `notification_sent_unrecorded`가 1건 남으며, 3초 동안 재발송이 없고 원래 큐와 DLQ가 모두 비어 메시지는 ack됐습니다.
+
+```text
+[sent-unrecorded] sendAttempts=1 deliveryRows=0 dlqMessages=0 queuedMessages=0
+```
 
 한계입니다. 외부 호출은 DB 트랜잭션에 묶을 수 없어서, 발송 후 이력 저장 전에 서버가 멈추면 한 번 더 발송될 수 있습니다(코드 구조 확인).
+`SENT_UNRECORDED`가 된 이벤트도 같습니다. 그 이벤트가 나중에 다시 전달되면(릴레이의 재발행이나 사람이 DLQ 메시지를 되돌리는 경우, 4-5절) 이력이 없어 다시 발송합니다(at-least-once). 기록하지 못했다는 사실은 ERROR 로그로만 알 수 있습니다.
 이력을 발송 전에 먼저 남기면 그 사이에 멈출 때 알림이 영영 가지 않습니다. 유실보다 드문 중복이 낫다고 보아 "발송 후 기록"을 택했습니다(판단). 완전히 막으려면 외부 API의 멱등 키가 필요한데 이 시뮬레이션에는 없습니다.
 
 #### 4-2. Consumer 처리 중 예외가 나면
 
-이 프로젝트의 답은 "3번 시도하고, 그래도 실패하면 예외 정보와 함께 DLQ에 보관하며, 원래 큐에서는 빠진다"입니다.
+이 프로젝트의 답은 "총 3회 시도(재시도 2회)하고, 그래도 실패하면 예외 정보와 함께 DLQ에 보관하며, 원래 큐에서는 빠진다"입니다.
 설정이 없었다면 Spring의 `auto` ack에서 예외는 "다시 큐에 넣어 달라"는 거절이라 같은 메시지가 끝없이 되돌아옵니다(강의 자료의 ack 표 기준이고 직접 재현하지는 않았습니다). 그래서 재시도 제한과 DLX를 한 쌍으로 설정했습니다.
 
 ```mermaid
@@ -677,31 +720,44 @@ flowchart TD
   C -->|성공| OK
   C -->|예외| R["예외 헤더를 붙여 DLX로 재발행(confirm 대기)"]
   R --> DQ["DLQ에 보관, 원본 ack"]
-  R -->|재발행 실패| X["원본 거절, 큐의 DLX 설정으로 DLQ (예외 헤더 없음)"]
+  R -->|재발행 실패| X["원본 거절(requeue=false), 큐의 DLX 설정 경로"]
+  X -->|"목적지는 정상, 예: confirm 타임아웃"| DQ2["DLQ에 도착 (예외 헤더 없음)"]
+  X -->|"목적지가 고장, 예: DLQ 바인딩 없음"| LOST["같은 목적지라 같이 실패, 원본과 DLQ 모두 0건"]
 ```
 
 | 설정 | 값 | 의미 |
 | --- | --- | --- |
-| `retry.max-retries`, `initial-interval`, `multiplier` | 2, 1s, 2 | 첫 시도 뒤 재시도 2번(총 3번), 대기 1초와 2초 |
-| `default-requeue-rejected` | false | 소진된 메시지를 큐에 되돌리지 않고 거절해 DLX로 보냄 |
-| `MessageRecoverer` | `RepublishMessageRecovererWithConfirms` | 예외 메시지, 스택, 원래 exchange와 routing key를 헤더에 붙여 재발행 |
+| `retry.max-retries`, `initial-interval`, `multiplier` | 2, 1s, 2 | 첫 시도 뒤 재시도 2번(총 3회 시도), 대기 1초와 2초 |
+| `MessageRecoverer` | `RepublishMessageRecovererWithConfirms` | 주 경로입니다. 예외 메시지, 스택, 원래 exchange와 routing key를 헤더에 붙여 DLX로 재발행하고 confirm을 기다림 |
+| `default-requeue-rejected` | false | 대체 경로입니다. 복구기가 예외로 끝났을 때 원본을 큐에 되돌리지 않고 거절해, 큐의 DLX 설정으로 보냄 |
 
-기본 `RepublishMessageRecoverer`는 재발행이 브로커에 닿았는지 confirm을 기다리지 않습니다. 그래서 재발행이 실제로 도착했는지 알 수 없는 채 원본을 ack하게 되고, 도착하지 못했다면 메시지가 사라질 수 있습니다. confirm을 기다리고 실패하면 예외를 던지는 `RepublishMessageRecovererWithConfirms`를 쓴 이유입니다(`NotificationDeadLetterConfig` 주석 기준). 재발행이 실패해 원본이 거절되는 아래쪽 경로는 코드 구조로만 확인했고 테스트하지 않았습니다.
+기본 `RepublishMessageRecoverer`는 재발행이 브로커에 닿았는지 confirm을 기다리지 않습니다. 그래서 재발행이 실제로 도착했는지 알 수 없는 채 원본을 ack하게 되고, 도착하지 못했다면 메시지가 사라질 수 있습니다. confirm을 기다리고 실패하면 예외를 던지는 `RepublishMessageRecovererWithConfirms`를 쓴 이유입니다(`NotificationDeadLetterConfig` 주석 기준).
+
+재발행이 실패했을 때의 대체 경로는 안전망이 아닙니다. 복구기가 재발행하는 목적지와 큐의 DLX 설정(`x-dead-letter-exchange`, `x-dead-letter-routing-key`)이 같은 exchange와 routing key이기 때문입니다.
+
+| 재발행이 실패한 이유 | 결과 |
+| --- | --- |
+| 목적지와 무관(confirm 타임아웃 등) | 거절된 원본이 큐의 DLX 설정으로 DLQ에 도착합니다. 예외 헤더는 붙지 않습니다. |
+| 목적지 자체(DLQ 바인딩이 없어 라우팅 실패) | 거절 경로도 같은 목적지로 가서 같이 실패합니다. 원본과 DLQ 모두 0건이 됩니다(유실). |
+| 연결 끊김 | 거절을 보낼 수 없어 ack되지 않은 원본이 큐로 되돌아가 다시 전달됩니다. |
+
+바인딩 누락 경우는 리뷰에서 RabbitMQ 4.3.8로 재현한 결과이고, 이 저장소의 테스트로는 확인하지 않았습니다. 나머지 두 행은 코드 구조 기준입니다. DLQ와 바인딩은 `NotificationTopology`가 선언하므로 누군가 바인딩을 지웠을 때만 생기는 경우입니다.
 재시도만 있고 DLX가 없으면 소진된 메시지는 조용히 사라집니다(큐 설정 주석과 강의 자료 기준이고 재현하지 않았습니다). 강의가 재시도 제한과 DLX를 함께 설정하라고 한 이유입니다.
 
 검증입니다(실제 RabbitMQ, 발송 지연 0 ms, 테스트 통과, 측정 결과).
 
 ```text
-[retry-success] attempts=3 deliveryRows=1 dlqMessages=0 elapsedMs=3176
-[dlq] attempts=3 dlqMessages=1 deliveryRows=0 exceptionHeader="provider down" elapsedMs=3104
+[retry-success] attempts=3 deliveryRows=1 dlqMessages=0 elapsedMs=3249
+[dlq] attempts=3 dlqMessages=1 deliveryRows=0 exceptionHeader="provider down" elapsedMs=3064
 ```
 
 | 시나리오 | 발송 시도 | 처리 이력 | DLQ | 확인한 내용 |
 | --- | --- | --- | --- | --- |
 | 앞 2번 실패 후 성공 | 3 | 1행 | 0건 | 재시도로 복구, 경과 시간이 대기 1초+2초 이상 |
-| 3번 모두 실패 | 3 | 0행 | 1건 | DLQ 메시지의 `messageId`가 `eventId`와 같고 예외 헤더가 있음, 원래 큐는 비어 있음 |
+| 3회 모두 실패 | 3 | 0행 | 1건 | DLQ 메시지의 `messageId`가 `eventId`와 같고 예외 헤더가 있음, 원래 큐는 비어 있음 |
 
-시도마다 `notification_delivery_failed` WARN이 한 줄, 소진되면 `notification_dead_lettered` ERROR가 한 줄 남습니다(테스트가 3건과 1건을 확인합니다). 예외 메시지에 개인정보가 섞일 수 있어 클래스 이름만 기록합니다.
+시도마다 `notification_delivery_failed` WARN이 한 줄, 소진되면 `notification_dead_lettered` ERROR가 한 줄 남습니다(테스트가 3건과 1건을 확인합니다). 로그에는 예외 메시지에 개인정보가 섞일 수 있어 클래스 이름만 기록합니다.
+다만 DLQ 메시지의 헤더(예외 메시지와 스택)와 outbox의 `last_error`(예외 메시지, 500자)에는 메시지를 그대로 남깁니다. 사람이 원인을 보고 재처리하려고 두는 곳이라 의도한 예외입니다(판단). 그 대신 예외 메시지에 개인정보를 넣지 않는 것이 전제입니다.
 실패한 시도는 이력을 남기지 않으므로 이후 재전달이 중복으로 오인되지 않습니다.
 재시도 동안 이 컨슈머는 다른 메시지를 처리하지 못합니다. 테스트의 경과 시간 3초 이상과 맞지만 이를 따로 재지는 않았고, 구조에서 나온 판단입니다.
 
@@ -728,9 +784,22 @@ DB 저장과 메시지 발행은 서로 다른 시스템에 대한 쓰기라 하
 릴레이(`NotificationOutboxRelay`)의 실패 처리입니다.
 
 - 1초마다(`@Scheduled(fixedDelay)`) `PENDING`이고 `next_attempt_at`이 지난 행을 id 순으로 최대 50건 읽어 발행합니다.
-- 실패하면 `attempt_count`를 올리고 `next_attempt_at`을 뒤로 밉니다. 대기는 1초에서 시작해 두 배씩 늘고 60초에서 멈춥니다. 오류는 500자까지 `last_error`에 남깁니다.
-- 10번 실패하면 `FAILED`로 두고 ERROR(`notification_outbox_failed`)를 남깁니다. 대기만 합치면 약 4분입니다(계산: 1+2+4+8+16+32+60+60+60초).
+- 실패하면 `attempt_count`를 올리고 `next_attempt_at`을 뒤로 밉니다. 대기는 1초에서 시작해 두 배씩 늘고 60초에서 멈춥니다. 오류는 분류와 함께 500자까지 `last_error`에 남깁니다.
 - 한 행이 실패하면 그 주기의 나머지는 건드리지 않습니다. 브로커가 내려갔을 가능성이 커서 뒤 행들이 한꺼번에 시도 횟수를 쓰지 않게 하려는 선택입니다.
+- 한 주기의 처리 시간에는 상한(`relay-max-duration`, 기본 10초)이 있습니다. 행 사이에서 확인해 넘었으면 이번 주기를 끝내고(WARN `notification_outbox_relay_budget_exceeded`) 남은 행은 다음 주기에 나갑니다. 첫 행은 항상 처리합니다.
+- 확인이 행 사이에서만 일어나므로 한 주기는 마지막 행의 발행 시간만큼 넘을 수 있습니다. 최악은 연결 대기 3초(`spring.rabbitmq.connection-timeout`) + confirm 대기 5초(`cgv.notification.rabbitmq.confirm-timeout`) = 8초입니다(계산).
+
+실패는 성격으로 나눕니다(`NotificationPublishFailure`).
+
+| 분류 | 실패 | 처리 |
+| --- | --- | --- |
+| `BROKER_UNAVAILABLE` | 연결 실패, confirm 타임아웃, 대기 중 인터럽트, 모든 nack(브로커 내부 오류, `reject-publish`로 가득 찬 큐, confirm 전에 채널이 닫힌 경우) | 대기 상한 60초로 계속 재시도합니다. 시도 횟수와 관계없이 `FAILED`가 되지 않습니다. |
+| `PERMANENT` | 라우팅 실패로 돌아온 메시지, 변환하거나 읽을 수 없는 payload, 분류하지 못한 예외 | `attempt_count`가 `max-attempts`(10)에 이르면 `FAILED`로 두고 ERROR(`notification_outbox_failed`)를 남깁니다. |
+
+처음에는 모든 실패를 같은 횟수로 세서, 브로커가 약 4분(대기만 1+2+4+8+16+32+60+60+60 = 243초, 계산) 넘게 내려가면 `PENDING` 행이 전부 `FAILED`가 될 수 있었습니다(코드에서 따라 나오는 결과이고 재현하지는 않았습니다). 이제 이 계산은 영구 실패가 처음부터 10번 이어질 때만 맞습니다.
+nack도 일시적 실패로 봅니다(판단). 브로커의 nack은 큐 프로세스의 내부 오류나 `reject-publish`로 큐가 가득 찼을 때 오고, 사유가 붙은 nack은 confirm을 기다리다 채널이 닫혔을 때 Spring AMQP가 만듭니다(코드 주석 기준). 모두 나중에 다시 보내면 성공할 수 있어 포기 대상으로 세지 않습니다.
+분류는 목 기반 테스트(`ReservationNotificationPublisherTest`, `NotificationOutboxRelayIntegrationTest`)로 확인했고, 실제 브로커에서 nack을 일으키거나 오래 내려 두는 시험은 하지 않았습니다.
+알려진 한계입니다. `attempt_count`는 성격과 상관없이 모든 시도를 세므로, 긴 장애 뒤에 처음 만난 영구 실패는 그 자리에서 바로 `FAILED`가 될 수 있습니다(`NotificationOutboxRelayIntegrationTest`가 이 동작을 확인합니다).
 
 outbox 저장이 실패하면 승인 트랜잭션 전체가 롤백됩니다. 알림 유실보다 예매 상태와 이벤트의 불일치를 막는 쪽을 택했습니다(판단).
 이때 토스 승인은 이미 끝났을 수 있어서 기존 UNKNOWN과 reconcile 경로로 복구됩니다. 4-4절의 테스트가 이 경로를 확인합니다.
@@ -743,7 +812,10 @@ outbox 저장이 실패하면 승인 트랜잭션 전체가 롤백됩니다. 알
 | 실제 결제 승인 커밋이면 예매 RESERVED와 outbox PENDING 1행 | `NotificationOutboxPaymentFlowIntegrationTest` | H2, 브로커 없음 |
 | 예매 확정 직후 롤백이면 outbox 0행, UNKNOWN이 reconcile로 SUCCEEDED가 되면 정확히 1행 | 같은 클래스 | H2, 브로커 없음 |
 | 발행 실패면 PENDING 유지, 시도 +1, 다음 시각 뒤로, 백오프 중에는 재시도 안 함, 이후 성공이면 PUBLISHED | `NotificationOutboxRelayIntegrationTest` | H2, 발행자는 목 |
-| 최대 시도 후 FAILED와 ERROR 로그, 이후 조회 제외, 한 행 실패 시 나머지 보류, id 순서 발행 | 같은 클래스 | H2, 발행자는 목 |
+| 영구 실패만 최대 시도 후 FAILED와 ERROR 로그, 이후 조회 제외, 한 행 실패 시 나머지 보류, id 순서 발행 | 같은 클래스 | H2, 발행자는 목 |
+| 브로커 불가는 최대 시도를 넘겨도 PENDING으로 상한 있는 백오프 재시도, 쌓인 시도 횟수 위의 영구 실패는 바로 FAILED | 같은 클래스 | H2, 발행자는 목 |
+| 한 주기가 시간 상한을 넘으면 행 사이에서 멈추고 남은 행은 다음 주기에 발행, 첫 행은 항상 발행 | 같은 클래스 | H2, 발행자는 목, 시계는 가짜 |
+| 발행 실패의 분류(nack, 채널 닫힘, confirm 타임아웃, 인터럽트, 라우팅 실패, 변환 실패, 닫힌 포트 연결 실패) | `ReservationNotificationPublisherTest` | 목, 연결 실패 1건은 실제 클라이언트 |
 | 응답, outbox, 릴레이, 브로커, 컨슈머, 이력 1행, outbox PUBLISHED | `ReservationNotificationRabbitIntegrationTest` | RabbitMQ 컨테이너, H2 |
 
 전체 통과 수와 실행 방법은 5절에 있습니다. outbox와 처리 이력 테이블의 테스트는 H2로 돌렸고, `mysqlTest`에는 포함하지 않았습니다. MySQL에서의 제약과 인덱스 동작은 이 테스트로 확인하지 않았습니다.
@@ -752,9 +824,11 @@ outbox 저장이 실패하면 승인 트랜잭션 전체가 롤백됩니다. 알
 
 | 한계 | 원인과 결과 | 개선 방향 |
 | --- | --- | --- |
-| 중복 발송 가능 | 발송 후 이력 전, 발행 후 PUBLISHED 기록 전의 장애는 at-least-once로 남습니다. | 외부 API 멱등 키 |
+| 중복 발송 가능 | 발송 후 이력 전(저장 실패 포함), 발행 후 PUBLISHED 기록 전의 장애는 at-least-once로 남습니다. | 외부 API 멱등 키 |
 | 릴레이는 단일 인스턴스 가정 | 행을 선점하는 잠금이 없어 둘 이상이면 같은 행을 동시에 발행합니다(중복은 컨슈머가 흡수). | `SKIP LOCKED` |
-| 릴레이가 스케줄러 스레드를 공유 | 별도 `TaskScheduler` 빈이 없어 Spring 기본 스케줄러(스레드 하나로 가정, `NotificationOutboxRelayScheduler` 주석 기준)를 쓰고, 좌석 선점 만료 정리와 매점 주문 정리와 번갈아 돕니다. confirm 대기가 최대 5초라 그만큼 다른 작업이 늦을 수 있습니다. | 스케줄러 풀 분리 |
+| 릴레이가 스케줄러를 공유 | 별도 `TaskScheduler` 빈이 없어 Spring 기본 스케줄러를 쓰고, 좌석 선점 만료 정리와 매점 주문 정리와 같이 돕니다. 기본은 스레드 1개라 `rabbitmq` 프로필이 `spring.task.scheduling.pool.size`를 2로, `spring.rabbitmq.connection-timeout`을 3초로 두었고, 릴레이 한 주기는 `relay-max-duration`(10초)에서 끊습니다. 상한은 행 사이에서만 확인하므로 한 주기는 마지막 행의 발행 시간(최대 8초, 계산)만큼 넘을 수 있습니다. | 전용 스케줄러 분리 |
+| 시도 횟수를 성격 구분 없이 셈 | 긴 장애 뒤 첫 영구 실패가 바로 `FAILED`가 될 수 있습니다(4-3절). | 성격별 횟수 분리 |
+| DLQ 목적지가 고장나면 유실 | 복구기와 큐의 DLX 설정이 같은 목적지라 DLQ 바인딩이 없으면 원본과 DLQ 모두 0건이 됩니다(4-2절). | 재발행 실패 메시지의 별도 보관, 바인딩 점검 |
 | 순서 보장 없음 | 실패한 행은 백오프 동안 뒤 행이 먼저 나갑니다. 알림 순서는 중요하지 않다고 판단했습니다. | 필요해지면 설계 |
 | 재시도가 컨슈머를 붙잡음 | 대기 1초+2초 동안 이 컨슈머는 다른 메시지를 처리하지 못합니다(구조 추론). | 재시도 큐 분리 |
 | FAILED와 DLQ의 재처리 수단 없음 | `FAILED` 행은 사람이 `PENDING`으로 되돌리고 DLQ 메시지는 직접 다시 보내야 합니다. 둘 다 해 보지 않았습니다. | 재처리 도구 |
@@ -769,42 +843,43 @@ outbox 저장이 실패하면 승인 트랜잭션 전체가 롤백됩니다. 알
 
 | 명령 | 대상 | Docker | 결과 |
 | --- | --- | --- | --- |
-| `./gradlew test` | H2. `rabbitmq` 태그 테스트는 제외 | 불필요 | 457개 통과, 건너뜀 1 (MySQL 전용 기존 케이스) |
-| `./gradlew rabbitmqTest` | 실제 RabbitMQ 컨테이너(Testcontainers, `rabbitmq:4.3.8-management`)와 H2. `application-rabbitmq.yml`을 그대로 읽어 운영 설정(재시도, confirm, prefetch)을 검증 | 필요 | 9개 통과 (클래스 5개) |
-| `./gradlew mysqlTest` | 일회용 MySQL 컨테이너의 락과 정합성 테스트 12개 클래스 | 필요 | 96개 통과 |
+| `./gradlew test` | H2. `rabbitmq` 태그 테스트는 제외 | 불필요 | 512개 중 511개 통과, 건너뜀 1 (MySQL 전용 기존 케이스) |
+| `./gradlew rabbitmqTest` | 실제 RabbitMQ 컨테이너(Testcontainers, `rabbitmq:4.3.8-management`)와 H2. `application-rabbitmq.yml`을 그대로 읽어 운영 설정(재시도, confirm, prefetch)을 검증 | 필요 | 11개 중 11개 통과 (클래스 5개) |
+| `./gradlew mysqlTest` | 일회용 MySQL 컨테이너의 락과 정합성 테스트 12개 클래스 | 필요 | 96개 중 96개 통과 |
 
-합쳐진 `week8` 브랜치(`02de2bb`)에서 `./gradlew clean test rabbitmqTest mysqlTest --continue`를 한 번에 실행해 모두 통과했습니다(2026-12-02, 3분 56초).
-`rabbitmqTest`의 9개는 리스너 통합 2, 컨슈머 재시작 1, 자동 시작 1, 발행 2, 신뢰성 3(중복, 재시도 성공, DLQ)입니다.
+합쳐진 `week8` 브랜치(`fc085f5`)에서 `./gradlew clean test rabbitmqTest mysqlTest --continue`를 한 번에 실행해 모두 통과했습니다(2026-12-03, 3분 17초). 통과/건너뜀/전체로 `test` 511/1/512(클래스 95개), `rabbitmqTest` 11/0/11, `mysqlTest` 96/0/96입니다.
+`rabbitmqTest`의 11개는 리스너 통합 3(응답이 먼저 돌아오는지 보는 래치, 시간 출력, 모드와 프로필 설정), 컨슈머 재시작 1, 자동 시작 1, 발행 2, 신뢰성 4(중복, 재시도 성공, DLQ, 발송 뒤 이력 저장 실패)입니다.
 알림 전용 테스트(outbox, 릴레이, 중복 방지)는 H2로만 돌리고 `mysqlTest`에는 넣지 않았습니다. `mysqlTest`에는 이벤트를 발행하는 `ReservationPaymentIntegrationTest`가 포함됩니다.
 
 #### 5-2. 결과 줄을 보는 방법
 
-응답 시간과 재시도 결과는 테스트가 `[notification-timing]`, `[consumer-restart]`, `[duplicate]`, `[retry-success]`, `[dlq]`로 시작하는 줄을 표준 출력에 찍습니다.
+응답 시간과 재시도 결과는 테스트가 `[notification-timing]`, `[consumer-restart]`, `[duplicate]`, `[retry-success]`, `[dlq]`, `[sent-unrecorded]`로 시작하는 줄을 표준 출력에 찍습니다.
 Gradle은 기본 설정에서 이 출력을 콘솔에 보여 주지 않습니다. 방법 1과 2는 실행해 확인했고, 방법 3은 생성된 리포트 파일에서 해당 항목이 있는 것을 확인했습니다.
 
 ```bash
 # 방법 1. -i 로 실행하고 해당 줄만 거릅니다. 이미 성공한 test는 UP-TO-DATE로 건너뛰므로 cleanTest를 앞에 붙입니다.
 ./gradlew cleanTest test --tests '*ReservationNotificationAsyncListenerIntegrationTest' \
   --tests '*ReservationNotificationSyncBaselineIntegrationTest' -i 2>&1 | grep notification-timing
-./gradlew rabbitmqTest -i 2>&1 | grep -E '\[(notification-timing|consumer-restart|duplicate|retry-success|dlq)\]'
+./gradlew rabbitmqTest -i 2>&1 | grep -E '\[(notification-timing|consumer-restart|duplicate|retry-success|dlq|sent-unrecorded)\]'
 
 # 방법 2. 실행이 끝난 뒤 XML 결과의 system-out 에서 찾습니다.
-grep -hE '^\[(notification-timing|consumer-restart|duplicate|retry-success|dlq)\]' build/test-results/rabbitmqTest/*.xml
+grep -hE '^\[(notification-timing|consumer-restart|duplicate|retry-success|dlq|sent-unrecorded)\]' build/test-results/rabbitmqTest/*.xml
 ```
 
 방법 3은 HTML 리포트(`build/reports/tests/rabbitmqTest/index.html`, `test` 태스크는 `build/reports/tests/test/index.html`)입니다. 클래스, 테스트 메서드 순으로 들어가면 "standard output" 항목에 같은 줄이 있습니다.
 
-`rabbitmqTest`와 `mysqlTest`는 `outputs.upToDateWhen { false }`라 호출할 때마다 실행됩니다. 값은 실행할 때마다 달라집니다. 이 문서를 정리하며 같은 테스트를 다시 돌렸을 때 비동기 응답 시간은 34 ms, 82 ms, 88 ms로, RabbitMQ 응답 시간은 44 ms와 67 ms로 나왔습니다. 문서의 값은 합쳐진 브랜치의 최종 전체 실행값입니다.
+`rabbitmqTest`와 `mysqlTest`는 `outputs.upToDateWhen { false }`라 호출할 때마다 실행됩니다. 값은 실행할 때마다 달라집니다. 같은 비동기 테스트의 응답이 리뷰 반영 전 전체 실행에서는 34 ms, 반영 뒤에는 29 ms였고, RabbitMQ 응답은 44 ms에서 33 ms로 나왔습니다(코드가 일부 달라 엄밀한 비교는 아닙니다). 문서의 값은 합쳐진 브랜치(`fc085f5`)의 최종 전체 실행값이고, 3-6절의 3단계 행만 따로 잰 값입니다.
 
 | 줄 | 출력하는 테스트 | 태스크 | 문서의 값 |
 | --- | --- | --- | --- |
-| `[notification-timing] mode=sync` | `ReservationNotificationSyncBaselineIntegrationTest` | `test` | 1535 ms / 1532 ms |
-| `[notification-timing] mode=async` | `ReservationNotificationAsyncListenerIntegrationTest` | `test` | 34 ms / 1537 ms |
-| `[notification-timing] mode=rabbitmq` | `ReservationNotificationRabbitIntegrationTest` | `rabbitmqTest` | 44 ms / 1628 ms |
-| `[consumer-restart]` | `ReservationNotificationConsumerRestartIntegrationTest` | `rabbitmqTest` | 3건 대기, 3건 처리, 111 ms |
+| `[notification-timing] mode=sync` | `ReservationNotificationSyncBaselineIntegrationTest` | `test` | 1524 ms / 1523 ms |
+| `[notification-timing] mode=async` | `ReservationNotificationAsyncListenerIntegrationTest` | `test` | 29 ms / 1540 ms |
+| `[notification-timing] mode=rabbitmq` | `ReservationNotificationRabbitIntegrationTest` | `rabbitmqTest` | 33 ms / 1704 ms |
+| `[consumer-restart]` | `ReservationNotificationConsumerRestartIntegrationTest` | `rabbitmqTest` | 3건 대기, 3건 처리, 이력 3행, 47 ms |
 | `[duplicate]` | `NotificationReliabilityRabbitIntegrationTest` | `rabbitmqTest` | 발행 3, 발송 1, 이력 1행 |
-| `[retry-success]` | 같은 클래스 | `rabbitmqTest` | 시도 3, 이력 1행, DLQ 0건, 3176 ms |
-| `[dlq]` | 같은 클래스 | `rabbitmqTest` | 시도 3, DLQ 1건, 이력 0행, 3104 ms |
+| `[retry-success]` | 같은 클래스 | `rabbitmqTest` | 시도 3, 이력 1행, DLQ 0건, 3249 ms |
+| `[dlq]` | 같은 클래스 | `rabbitmqTest` | 시도 3, DLQ 1건, 이력 0행, 3064 ms |
+| `[sent-unrecorded]` | 같은 클래스 | `rabbitmqTest` | 발송 1, 이력 0행, DLQ 0건, 큐 0건 |
 
 #### 5-3. 로컬에서 RabbitMQ 방식으로 실행하기
 
@@ -822,6 +897,8 @@ RABBITMQ_PASSWORD=<같은 값> docker compose -f compose.rabbitmq.yml down
 
 - `application-rabbitmq.yml`에는 데이터소스가 없어서 다른 프로필이 DB를 줘야 합니다. 위 조합은 4주차 6절의 H2 메모리 DB를 쓰는 `payment-demo`와 함께 켜는 것입니다.
 - 이 조합은 실제로 실행해 확인했습니다. 앱이 기동해 브로커에 연결했고, 큐 `cgv.notification.reservation-confirmed`와 `cgv.notification.reservation-confirmed.dlq`가 만들어졌으며, `/actuator/health`가 `UP`이었습니다.
+- 비밀번호 환경변수가 없거나 `rabbitmq` 프로필 없이 `cgv.notification.delivery=rabbitmq`만 주면 `NotificationRabbitSettingsVerifier`가 기동을 실패시킵니다(3-2절). 컨텍스트 러너 테스트로 확인했고, 앱을 그렇게 띄워 보지는 않았습니다.
+- 브로커 컨테이너를 다시 만들어도 큐와 메시지가 남도록 `compose.rabbitmq.yml`이 `hostname: cgv-rabbitmq`를 고정합니다(3-2절). 이 설정 전에 만든 볼륨의 데이터는 새 노드 이름으로 옮겨지지 않습니다.
 - 결제를 끝까지 진행해 알림이 컨슈머를 거치는 흐름은 이 방법으로 확인하지 않았습니다. 그 흐름은 토스 테스트 키가 필요하고(4주차 6절), 대신 `ReservationNotificationRabbitIntegrationTest`가 `PaymentGateway` 목으로 같은 경로를 검증합니다.
 - 로컬 MySQL로 실행하려면 `local` 같은 프로필과 조합해야 합니다. `application-local.yml`은 `.gitignore` 대상이라 저장소에 없고, 이 조합은 실행해 보지 않았습니다.
 - 브로커 없이 기본 방식(`async`)으로 실행하려면 `rabbitmq` 프로필만 빼면 됩니다. 기존 실행 방법과 배포가 그대로 동작합니다.
@@ -831,22 +908,43 @@ RABBITMQ_PASSWORD=<같은 값> docker compose -f compose.rabbitmq.yml down
 - **직접 만든 `Executor` 빈은 Boot의 기본 실행기를 밀어냅니다.** 알림 전용 풀을 빈으로 등록하면 `applicationTaskExecutor` 자동 구성이 물러납니다. 기본 실행기를 남기려고 `spring.task.execution.mode: force`를 켰고, 통합 테스트가 이 빈이 남아 있는지 확인합니다. force 모드에서는 Boot가 `AsyncConfigurer` 빈을 감싸 바꾸므로, 설정 클래스가 이를 구현하지 않고 예외 핸들러만 주는 별도 `@Bean`으로 뒀습니다.
 - **스레드 풀은 core, 큐, max 순서로 일하고, 무제한 큐에서는 max가 쓰이지 않습니다.** core 2, max 4, queue 3인 풀에 작업 10개를 넣었을 때 7개를 받고 8번째부터 거절됐고, 큐만 무제한으로 바꾸면 풀은 2개에 머물렀습니다. Boot 기본 실행기(core 8, 무제한 큐)도 같은 이유로 `max-size`가 의미 없습니다.
 - **프록시 방식 `@Async`는 호출 경로에 따라 동기로 실행됩니다.** 같은 클래스 안의 `this.async()`는 호출 스레드에서, `final` 메서드는 프록시를 거쳐도 `main` 스레드에서 실행됐습니다. 그래서 알림 리스너를 이벤트를 발행하는 서비스와 다른 빈으로 두었습니다.
-- **Boot 4에서는 재시도 속성이 `max-retries`입니다.** Boot 4.1.1의 `RabbitProperties.Retry`에는 `maxAttempts`가 없고 `maxRetries`가 있습니다. 이 값은 첫 시도 뒤의 재시도 횟수라서 총 3번 시도하려면 2로 둡니다.
+- **Boot 4에서는 재시도 속성이 `max-retries`입니다.** Boot 4.1.1의 `RabbitProperties.Retry`에는 `maxAttempts`가 없고 `maxRetries`가 있습니다. 이 값은 첫 시도 뒤의 재시도 횟수라서 총 3회 시도하려면 2로 둡니다.
 - **Publisher confirm의 ack만으로는 라우팅 실패를 알 수 없습니다.** 맞는 큐가 없어 버려진 메시지도 브로커는 받았다는 뜻으로 ack합니다. `mandatory`와 `publisher-returns`를 켜고 돌아온 메시지를 실패로 보아야 하고, 바인딩을 지우고 발행하면 `NotificationPublishException`이 나는 것을 테스트로 확인했습니다.
-- **`RepublishMessageRecoverer`는 재발행이 브로커에 닿았는지 기다리지 않습니다.** 그래서 도착 여부를 모른 채 원본을 ack하게 됩니다. `RepublishMessageRecovererWithConfirms`는 confirm을 기다리고 실패하면 예외를 던져 원본이 큐의 DLX로 가게 합니다.
+- **`RepublishMessageRecoverer`는 재발행이 브로커에 닿았는지 기다리지 않습니다.** 그래서 도착 여부를 모른 채 원본을 ack하게 됩니다. `RepublishMessageRecovererWithConfirms`는 confirm을 기다리고 실패하면 예외를 던집니다. 이때 원본의 거절 경로(큐의 DLX)는 같은 목적지를 쓰므로, 목적지가 고장난 경우의 안전망은 되지 못합니다(4-2절).
 - **Spring 테스트는 캐시된 컨텍스트를 멈췄다가 `start()`로 다시 시작합니다.** 이때 리스너 컨테이너는 `auto-startup=false`여도 시작되어 로컬 5672 포트로 접속을 시도했습니다. 브로커 없는 테스트는 컨슈머 빈 자체를 없애는 `cgv.notification.consumer.enabled=false`를 쓰게 됐고, 이 스위치가 생긴 이유입니다.
 - **outbox는 정확히 한 번이 아니라 최소 한 번 전달을 줍니다.** 발행 뒤 `PUBLISHED` 기록 전에 서버가 멈추면 같은 이벤트가 다시 나가므로 컨슈머가 멱등해야 합니다. 그래서 `eventId` 유니크 이력 테이블을 함께 두었습니다.
 - **`AFTER_COMMIT`은 롤백된 이벤트의 발행을 막을 뿐, 커밋 뒤의 유실은 막지 못합니다.** 3단계의 커밋 직후 직접 발행은 발행 실패를 로그로만 처리해 메시지를 잃을 수 있었습니다. outbox는 `@EventListener`와 `MANDATORY`로 같은 트랜잭션에 참여해 이벤트를 먼저 저장하는 방식입니다.
-- **응답 시간은 한 번 잰 값으로 비교하기 어렵습니다.** 같은 테스트를 다시 돌리자 비동기 응답이 34 ms에서 88 ms까지 달라졌습니다. 그래서 값의 크기보다 "응답이 알림 지연(1500 ms)만큼 줄었다"는 구조적인 차이만 해석했습니다.
+- **응답 시간은 한 번 잰 값으로 비교하기 어렵습니다.** 리뷰 반영 전후의 전체 실행에서 비동기 응답이 34 ms에서 29 ms로, RabbitMQ 응답이 44 ms에서 33 ms로 달라졌습니다. 그래서 값의 크기보다 "응답이 알림 지연(1500 ms)만큼 줄었다"는 구조적인 차이만 해석했고, 응답이 먼저 돌아오는지는 시간 상한 대신 래치로 단언합니다.
+- **RabbitMQ 데이터는 노드 이름, 곧 호스트 이름에 묶여 있습니다.** 컨테이너를 다시 만들면 호스트 이름이 바뀌어 같은 볼륨을 붙여도 큐가 보이지 않았습니다(큐 조회 404). `hostname`을 고정하자 이어서 읽혔습니다(200). 볼륨만 지키면 된다는 가정이 틀렸습니다.
+- **외부 호출이 성공한 뒤의 저장소 실패는 재시도로 보내면 안 됩니다.** 발송 뒤 이력 저장이 실패했을 때 예외를 올리면 같은 알림이 다시 나가거나, 이미 나간 알림이 DLQ로 갑니다. 이 경우는 ERROR 로그를 남기고 ack하고, 대신 중복 발송 가능성을 한계로 적었습니다.
+- **nack은 영구 실패의 신호가 아닙니다.** 브로커의 내부 오류나 큐 가득 참, 채널 닫힘에서도 오므로 나중에 다시 보내면 성공할 수 있습니다. 모든 실패를 같은 횟수로 세면 브로커가 잠시만 길게 내려가도 outbox 행이 전부 `FAILED`가 되므로, 실패를 성격별로 나눴습니다.
+
+#### 8주차 리뷰 반영
+
+1차 제출 뒤 두 차례의 독립 리뷰를 받아 코드와 문서를 고쳤습니다. 지적된 항목과 반영 위치입니다.
+
+| 항목 | 문제 | 고친 내용 | 절 |
+| --- | --- | --- | --- |
+| A. 노드 이름 | 컨테이너를 다시 만들면 노드 이름이 바뀌어 큐가 사라진 것처럼 보임 | `hostname: cgv-rabbitmq` 고정 | 3-2, 5-3 |
+| B. 중복 방지 경계 | 발송 뒤 저장 실패를 중복으로 오인하거나, 재시도와 DLQ로 보내 재발송 | `eventId` 정규 UUID 검증, 결과 4종, 저장 실패는 ack | 4-1 |
+| C. 전달 방식 판정 | 문자열 비교로 `rabbit-mq`에서 두 방식이 모두 꺼지고, 프로필 없는 `rabbitmq`는 confirm 없이 동작 | `Binder` 한 곳에서 판정, 기동 검증 | 3-2 |
+| D. outbox 실패 분류 | 브로커가 약 4분 내려가면 모든 행이 `FAILED` | `BROKER_UNAVAILABLE`과 `PERMANENT` 분리 | 4-3 |
+| E. 스케줄러 지연 | 릴레이가 스케줄러 스레드를 오래 붙잡고, 연결 대기가 최대 60초 | 풀 크기 2, 연결 대기 3초, 한 주기 시간 상한 | 4-3, 4-5 |
+| F. 재시작 테스트 | `send` 진입을 처리 완료로 오인 | 이력 커밋 행 수를 기다림 | 3-5 |
+| G. 응답 시간 테스트 | 시간 상한 단언이 부하에 따라 실패 | 래치 테스트 분리, 측정 테스트는 출력만 | 2-6, 3-6 |
+| nack | nack을 영구 실패로 취급 | 일시적 실패로 재분류 | 4-3 |
+
+문서도 바로잡았습니다. DLQ의 대체 경로, 종료 대기 시간(20초 + 10초), 풀 지표(`executor.queued`는 이미 있음), 빈 생성 범위, 스케줄러 상한, 테스트 수 표기(건너뛴 1개를 통과로 세던 것을 "통과/건너뜀/전체"로 구분), 3단계 행의 재측정이 해당합니다.
+반영한 커밋은 `git log --oneline 96bdef6..week8`으로 볼 수 있고, `86c2e95`(A, E 일부), `8e3dcd1`(B), `eeae6c2`(C), `be8955a`(D, E), `55ccefc`(F, G와 테스트), `390a2d0`(nack)입니다.
 
 #### 8주차 구분 정리와 추가 개선 후보
 
 | 구분 | 내용 |
 | --- | --- |
-| 구현 완료, 테스트 통과 | 예매 확정 이벤트와 `@Async` 알림(H2), RabbitMQ 발행과 소비, 컨슈머 중지와 재시작, 중복 방지, 재시도와 DLQ(실제 RabbitMQ와 H2), outbox와 릴레이(H2, 발행자는 목), outbox부터 컨슈머까지의 통합(실제 RabbitMQ) (`test` 457개, `rabbitmqTest` 9개, `mysqlTest` 96개 통과) |
-| 측정 결과 | 동기, 비동기, RabbitMQ 방식의 응답 시간과 알림 완료 시각(2-6, 3-6), 컨슈머 재시작, 중복, 재시도, DLQ 결과 줄(3-5, 4-1, 4-2) |
-| 판단 | 풀 크기 2/4/100과 거절 시 로그 후 버림, RabbitMQ와 classic 큐 선택, 발송 후 이력 기록, outbox 저장 실패 시 전체 롤백, 동기 방식에서 커넥션을 쥘 가능성 |
-| 추가 개선 후보 | 외부 API 멱등 키, `SKIP LOCKED` 릴레이, 스케줄러 풀 분리, 재시도 큐 분리, `FAILED` 행과 DLQ 재처리 도구, 보관 정리와 지표, quorum queue와 여러 노드, 브로커 재시작 시험, 알림 테스트의 MySQL 검증 |
+| 구현 완료, 테스트 통과 | 예매 확정 이벤트와 `@Async` 알림(H2), RabbitMQ 발행과 소비, 컨슈머 중지와 재시작, 중복 방지와 발송 뒤 저장 실패 경계, 재시도와 DLQ(실제 RabbitMQ와 H2), outbox와 릴레이, 실패 분류와 한 주기 시간 상한(H2, 발행자는 목), 전달 방식 판정과 기동 검증(브로커 없음), outbox부터 컨슈머까지의 통합(실제 RabbitMQ) (`test` 512개 중 511개 통과와 1개 건너뜀, `rabbitmqTest` 11개, `mysqlTest` 96개 통과) |
+| 측정 결과 | 동기, 비동기, RabbitMQ 방식의 응답 시간과 알림 완료 시각(2-6, 3-6. 3단계 행은 `d7e410d`에서 재측정), 컨슈머 재시작, 중복, 재시도, DLQ, 발송 뒤 저장 실패 결과 줄(3-5, 4-1, 4-2), 노드 이름 재현 결과(3-2) |
+| 판단 | 풀 크기 2/4/100과 거절 시 로그 후 버림, RabbitMQ와 classic 큐 선택, 발송 후 이력 기록, 발송 뒤 저장 실패는 ack하고 로그만 남김, nack을 일시적 실패로 분류, DLQ 헤더와 `last_error`에 예외 메시지를 남김, outbox 저장 실패 시 전체 롤백, 동기 방식에서 커넥션을 쥘 가능성. 종료 대기 최악 30초와 릴레이 한 주기의 상한은 설정값으로 구한 계산입니다. |
+| 추가 개선 후보 | 외부 API 멱등 키, `SKIP LOCKED` 릴레이, 전용 스케줄러 분리, 실패 성격별 시도 횟수 분리, 재발행 실패 메시지의 별도 보관, 거절 횟수 지표, 재시도 큐 분리, `FAILED` 행과 DLQ 재처리 도구, 보관 정리와 지표, quorum queue와 여러 노드, 브로커 재시작과 장시간 중단 시험, 알림 테스트의 MySQL 검증 |
 
 ## 7주차 트랜잭션과 성능 최적화
 
