@@ -38,6 +38,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.aop.framework.Advised;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.*;
 import org.springframework.data.jpa.repository.support.JpaRepositoryFactory;
 import org.springframework.orm.jpa.*;
@@ -660,9 +661,10 @@ class PaymentServiceIntegrationTest {
         @Bean ReservationRepository reservations(EntityManager em) { return new JpaRepositoryFactory(em).getRepository(ReservationRepository.class); }
         @Bean PaymentTransactionService paymentTransactions(PurchaseRepository purchases, PaymentRepository payments,
                 PaymentOperationRepository operations, UserRepository users, PurchaseItemRepository items,
-                CinemaStockRepository stocks, TossPaymentProperties properties, ReservationRepository reservations) {
+                CinemaStockRepository stocks, TossPaymentProperties properties, ReservationRepository reservations,
+                ApplicationEventPublisher events) {
             var handlers = new PaymentTargetHandlers(List.of(new PurchasePaymentHandler(purchases, items, stocks),
-                    new ReservationPaymentHandler(reservations)));
+                    new ReservationPaymentHandler(reservations, events)));
             return new PaymentTransactionService(purchases, payments, operations, users, handlers, properties);
         }
         @Bean PaymentService paymentService(PaymentTransactionService transactions, TossPaymentClient client) {
