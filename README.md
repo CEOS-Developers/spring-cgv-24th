@@ -534,3 +534,50 @@ H2의 동일한 데이터로 변경 전후에 MockMvc 요청을 실행했다. �
 | 존재하지 않는 극장 ID | 404 | 1회 | 2회 |
 
 상품이 등록된 극장을 조회하면 DB 왕복을 한 번 줄이고, 존재하지 않는 ID를 조회하면 한 번 더 사용한다. 따라서 전자의 요청 수가 후자보다 많을 때 전체 SELECT 횟수가 줄어든다. [요청별 응답 및 SQL 횟수 검증](src/test/java/com/cgvclone/cgv/domain/cinema/CinemaGoodsApiTests.java)
+
+# 8주차 과제
+
+## 1. 비동기 처리
+
+### 동기·비동기와 블로킹·논블로킹
+
+**동기·비동기**는 작업 결과를 어떻게 받는지에 관한 구분이다. 동기 방식에서는 호출자가 직접 결과를 확인하고, 비동기 방식에서는 작업을 맡긴 뒤 완료 결과를 별도로 받을 수 있다.
+**블로킹·논블로킹**은 호출한 스레드가 결과를 기다리는 동안 다른 일을 할 수 있는지에 관한 구분이다.
+
+| 조합 | 호출한 스레드에서 일어나는 일 |
+| --- | --- |
+| 동기 + 블로킹 | 결제 승인 API를 동기 HTTP 클라이언트로 호출하면 응답이 올 때까지 요청 스레드가 기다린다. |
+| 동기 + 논블로킹 | 논블로킹 소켓에서 `read()`가 0을 반환하면 다른 일을 하고, 나중에 직접 다시 호출해 데이터를 읽는다. |
+| 비동기 + 블로킹 | 작업을 스레드 풀에 제출한 직후 `Future.get()`을 호출하면 결과가 준비될 때까지 호출 스레드가 기다린다. |
+| 비동기 + 논블로킹 | 비동기 HTTP 요청에 `thenAccept()`로 완료 시 실행할 함수를 등록한다. 호출 스레드는 다른 일을 하고, 응답이 도착하면 등록한 함수가 결과를 처리한다. |
+
+### Spring의 `@Async`와 자기 호출(Self-Invocation)
+
+`@EnableAsync`를 활성화하고 다른 빈의 `@Async` 메서드를 호출하면, 기본 설정에서는 Spring 프록시가 호출을 가로채 실행기(`TaskExecutor`)에 작업을 제출한다. 예를 들어 주문 확정 후 알림 발송을 스레드 풀에 맡기면 요청 스레드는 발송 완료를 기다리지 않고 주문 결과를 반환할 수 있다. 다만 풀의 대기열은 애플리케이션 메모리에 있으므로 프로세스가 갑자기 종료되면 대기 중인 알림은 유실될 수 있다.
+
+같은 `OrderService` 안에서 `this.sendNotification()`을 호출하면 프록시를 거치지 않아 요청 스레드가 알림까지 발송한다. 알림 메서드를 별도의 `NotificationService` 빈으로 옮기고, `OrderService`에 주입한 빈의 `@Async` 메서드를 호출하면 프록시를 통해 작업이 제출된다. [Spring 공식 문서](https://docs.spring.io/spring-framework/reference/integration/scheduling.html#scheduling-annotation-support)
+
+### 스레드 풀은 언제 커질까?
+
+`ThreadPoolTaskExecutor`에서 `corePoolSize`는 기본 작업 스레드 수, `queueCapacity`는 대기할 수 있는 작업 수, `maxPoolSize`는 작업 스레드 수의 상한이다. 예를 들어 각각 **2, 10, 4**로 설정하고 작업이 하나도 끝나기 전에 요청이 몰리면 다음 순서로 처리한다. [Java 21 공식 문서](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html)
+
+1. 처음 2개 작업은 스레드를 하나씩 만들어 실행한다.
+2. 다음 10개 작업은 큐에서 기다린다.
+3. 큐가 가득 찬 뒤 들어온 2개 작업은 추가 스레드에서 실행한다. 이때 총 4개 스레드가 일한다.
+4. 15번째 작업부터는 거부 정책을 따른다. 기본 정책에서는 작업을 제출한 쪽에 예외가 발생한다.
+
+CPU 연산이 많은 작업은 스레드를 늘리면 문맥 전환 비용이 커질 수 있다. 외부 API 응답을 기다리는 작업은 동시 실행의 이점이 있지만, 연결 풀이나 외부 API의 동시 요청 한도에 먼저 도달할 수 있다. 풀 크기를 조정할 때는 **처리량과 큐 대기 시간**을 함께 확인해야 한다.
+
+## 2. CGV 서비스에 비동기 처리 적용하기
+
+- **적용 기능과 이유** — 결제 전 주문의 취소 완료 로그(`payment.order.cancelled`)를 비동기로 기록한다. 운영자가 확정된 취소 내역을 추적하는 용도이므로 사용자가 로그 출력을 기다릴 필요가 없다.
+- **응답 기준** — 주문 소유자를 확인하고 주문 상태 변경(`PENDING → CANCELED`)과 예약 재고 복구를 한 트랜잭션으로 커밋한다. 커밋이 성공하면 로그 작업을 제출하고 취소 결과를 반환한다. [취소 API](src/main/java/com/cgvclone/cgv/domain/payment/PaymentController.java) · [트랜잭션](src/main/java/com/cgvclone/cgv/domain/payment/PaymentOrderService.java)
+- **작업 분리와 스레드 풀** — 별도 빈의 `CancellationLog.write()`에 `@Async("cancellationLogExecutor")`를 적용했다. 전용 풀은 기본 스레드 1개로 처리하고, 대기열 32칸이 가득 차면 최대 2개까지 늘어난다. [로그 작업](src/main/java/com/cgvclone/cgv/domain/payment/CancellationLog.java) · [풀 설정](src/main/java/com/cgvclone/cgv/domain/payment/CancellationLogConfig.java)
+- **예외 처리** — 실행 중 `void` 메서드 밖으로 전파된 예외는 Spring의 기본 `AsyncUncaughtExceptionHandler`가 기록한다. 작업 제출이 거절되면 컨트롤러가 `TaskRejectedException`을 잡아 경고를 남기고 이미 커밋된 취소 결과를 반환한다.
+
+**적용 전후 테스트 결과** — H2·MockMvc에서 로그 출력에만 300ms 지연을 주고 1회 예열 후 3회 측정했다. 아래 값은 요청 시작부터 각 시점까지 걸린 시간의 중앙값이다. 두 방식 모두 HTTP 200과 `CANCELED`를 반환했고, 응답 직후 재고 복구를 확인했다. [측정 테스트](src/test/java/com/cgvclone/cgv/domain/payment/CancellationLogTests.java)
+
+| 방식 | 취소 응답까지 | 로그 기록 완료까지 | 로그 실행 스레드 |
+| --- | ---: | ---: | --- |
+| 동기 | 314ms | 308ms | `Test worker` |
+| 비동기 | **6ms** | 310ms | `cancel-log-1` |
