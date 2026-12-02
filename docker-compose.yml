@@ -32,11 +32,33 @@ services:
       # 컨테이너 안의 localhost는 앱 자신이다. compose 네트워크에서는 서비스 이름으로 DB를 찾는다.
       DB_HOST: db
       DB_PORT: 3306
+      RABBITMQ_HOST: rabbitmq
     ports:
       - "8080:8080"
     depends_on:
       db:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  # 예매 확정 티켓 알림의 메시지 브로커. 관리 UI(15672)에서 큐에 쌓인 메시지를 본다. 운영 EC2에는 띄우지 않는다.
+  # guest 계정은 localhost에서만 접속되므로 앱용 계정을 만든다. 비밀번호는 로컬 전용 기본값이다.
+  rabbitmq:
+    image: rabbitmq:4.1-management
+    environment:
+      RABBITMQ_DEFAULT_USER: cgv
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-cgv-local}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
 
   # 로컬 모니터링. 운영 EC2에는 띄우지 않는다(메모리 여유가 없고 메트릭 엔드포인트도 열지 않는다).
   prometheus:
@@ -72,4 +94,5 @@ services:
 
 volumes:
   db-data:
+  rabbitmq-data:
   prometheus-data:

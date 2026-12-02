@@ -19,10 +19,13 @@ import com.ceos24.cgv.domain.reservation.entity.AudienceType;
 import com.ceos24.cgv.domain.reservation.entity.Reservation;
 import com.ceos24.cgv.domain.reservation.repository.ReservationRepository;
 import com.ceos24.cgv.domain.reservation.repository.ReservationSeatRepository;
+import com.ceos24.cgv.domain.reservation.repository.ReservationTicketNotificationRepository;
+import com.ceos24.cgv.domain.reservation.entity.ReservationTicketNotification;
 import com.ceos24.cgv.domain.reservation.repository.ReservationSeatRepository.SeatPositionProjection;
 import com.ceos24.cgv.domain.reservation.entity.ReservationSeat;
 import com.ceos24.cgv.domain.reservation.entity.ReservationStatus;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCancelAttempt;
+import com.ceos24.cgv.domain.reservation.dto.ReservationTicketMessage;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCreateRequest;
 import com.ceos24.cgv.domain.reservation.dto.ReservationDetailRow;
 import com.ceos24.cgv.domain.reservation.dto.ReservationPaymentAttempt;
@@ -40,6 +43,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -79,6 +83,8 @@ class ReservationServiceTest {
     @Mock ReservationSeatRepository reservationSeatRepository;
     @Mock PaymentRepository paymentRepository;
     @Mock PaymentCancelRepository paymentCancelRepository;
+    @Mock ReservationTicketNotificationRepository ticketNotificationRepository;
+    @Mock ApplicationEventPublisher eventPublisher;
 
     ReservationService service;
 
@@ -86,7 +92,8 @@ class ReservationServiceTest {
     void setUp() {
         Clock clock = Clock.fixed(NOW.atZone(ZONE).toInstant(), ZONE);
         service = new ReservationService(reservationRepository, screeningRepository,
-                userRepository, reservationSeatRepository, paymentRepository, paymentCancelRepository, clock);
+                userRepository, reservationSeatRepository, paymentRepository, paymentCancelRepository,
+                ticketNotificationRepository, clock, eventPublisher);
     }
 
     // ─── create ───────────────────────────────────────────────────────────────
@@ -429,6 +436,7 @@ class ReservationServiceTest {
         TossPayment approved = TestFixtures.approvedToss("tgen_test_key", payment.getOrderId(), 14000,
                 NOW.atZone(ZONE).toOffsetDateTime().withOffsetSameInstant(ZoneOffset.ofHours(9)));
 
+        given(ticketNotificationRepository.save(any())).willAnswer(inv -> inv.getArgument(0));
         ReservationResponse response = service.completePayment(attemptOf(payment, hold, NOW.plusMinutes(10)), approved);
 
         // 잠금보다 먼저 읽으면 InnoDB 스냅샷이 그때 잡혀, 정리가 커밋한 결제 상태를 보지 못한다
@@ -441,6 +449,12 @@ class ReservationServiceTest {
         assertThat(payment.getPaymentKey()).isEqualTo("tgen_test_key");
         assertThat(payment.getMethod()).isEqualTo("카드");
         assertThat(payment.getApprovedAt()).isEqualTo(NOW);
+        // 알림은 확정과 같은 트랜잭션에 행으로 저장하고(아웃박스), 커밋 뒤 바로 보낼 수 있게 이벤트만 발행한다
+        ArgumentCaptor<ReservationTicketNotification> saved = ArgumentCaptor.forClass(ReservationTicketNotification.class);
+        verify(ticketNotificationRepository).save(saved.capture());
+        assertThat(saved.getValue().getReservation()).isSameAs(hold);
+        assertThat(saved.getValue().getMessage()).endsWith("좌석 A1");
+        verify(eventPublisher).publishEvent(any(ReservationTicketMessage.class));
     }
 
     @Test
@@ -464,6 +478,7 @@ class ReservationServiceTest {
         assertThat(hold.getSeats()).allMatch(ReservationSeat::isOccupied);
         // 거절을 반복해 좌석을 붙잡지 못하도록 원래 만료 시각으로 돌아간다
         assertThat(hold.getExpiresAt()).isEqualTo(before);
+        verify(eventPublisher, never()).publishEvent(any());
     }
 
     @Test
@@ -483,6 +498,7 @@ class ReservationServiceTest {
                 .extracting("errorCode").isEqualTo(ErrorCode.INVALID_PAYMENT_STATUS);
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
         assertThat(hold.getStatus()).isEqualTo(ReservationStatus.PENDING);
+        verify(eventPublisher, never()).publishEvent(any());
     }
 
     // ─── getById ──────────────────────────────────────────────────────────────

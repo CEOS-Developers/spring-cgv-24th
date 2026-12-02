@@ -7,6 +7,23 @@ spring:
   # 테스트끼리 캐시된 영화 목록을 나눠 보면 앞 테스트의 데이터가 남는다. 캐시 동작은 MovieServiceCacheTest만 켜서 본다.
   cache:
     type: none
+  # 메인 application.yaml과 같은 메시징 동작(confirm, 반송, 재시도 후 DLQ). 접속 정보는 테스트 컨테이너가 넣는다.
+  # 이 파일이 메인 설정을 통째로 가리므로 빠뜨리면 실패한 메시지가 끝없이 다시 큐에 들어간다.
+  rabbitmq:
+    publisher-confirm-type: simple
+    publisher-returns: true
+    template:
+      mandatory: true
+    listener:
+      simple:
+        concurrency: 2
+        prefetch: 1
+        default-requeue-rejected: false
+        retry:
+          enabled: true
+          max-retries: 2
+          initial-interval: 100ms
+          multiplier: 2
   jpa:
     hibernate:
       ddl-auto: create-drop
@@ -35,3 +52,17 @@ toss-payments:
 # 결과 불명 결제 정리 스케줄러를 끈다. 테스트는 정리 메서드를 직접 부른다(SchedulingConfig).
 scheduling:
   enabled: false
+
+# 브로커가 필요한 테스트(ReservationTicketMessagingTest)만 rabbitmq로 바꾸고 컨테이너를 띄운다.
+# 알림 지연을 없앤다. 지연이 있으면 확정하는 테스트마다 알림 스레드가 2초씩 남는다.
+notification:
+  transport: direct
+  delay: 0s
+  core-pool-size: 2
+  max-pool-size: 4
+  queue-capacity: 100
+
+management:
+  health:
+    rabbit:
+      enabled: false

@@ -24,6 +24,7 @@ dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-security'
 	implementation 'org.springframework.boot:spring-boot-starter-actuator'
 	implementation 'org.springframework.boot:spring-boot-starter-cache'
+	implementation 'org.springframework.boot:spring-boot-starter-amqp'
 	implementation 'com.github.ben-manes.caffeine:caffeine'
 	runtimeOnly 'io.micrometer:micrometer-registry-prometheus'
 	// 로그에 traceId를 붙이는 용도. 내보낼 곳(Zipkin 등)이 없어 span은 수집하지 않는다.
@@ -50,6 +51,7 @@ dependencies {
 	// 동시성 테스트 전용. 잠금·교착 동작은 H2의 MySQL 모드가 흉내 내지 못해 실제 MySQL 컨테이너에서 돌린다.
 	testImplementation 'org.springframework.boot:spring-boot-testcontainers'
 	testImplementation 'org.testcontainers:testcontainers-mysql'
+	testImplementation 'org.testcontainers:testcontainers-rabbitmq'
 }
 
 tasks.named('test') {

@@ -37,6 +37,7 @@ class LoadtestDataTest {
     void tearDown() {
         transactionTemplate.executeWithoutResult(status -> {
             em.createQuery("delete from ReservationSeat").executeUpdate();
+            em.createQuery("delete from ReservationTicketNotification").executeUpdate();
             em.createQuery("delete from Reservation").executeUpdate();
             em.createQuery("delete from User u where u.loginId like 'loadtest%'").executeUpdate();
             em.createQuery("delete from Screening").executeUpdate();

@@ -3271,3 +3271,208 @@ A안은 바로 처리한다. 원래 요청의 T2와 겹쳐도 행 잠금 + `IN_P
 | `docs/perf/` | 실험 데이터·측정 SQL |
 | `loadtest/scripts/movies.js`, `docker-compose.loadtest.yml` | 캐시 측정 시나리오, `CACHE_TYPE` |
 | `README.md` | 「성능 최적화」 절, 측정 스크린샷(`docs/images/perf/`) |
+
+## 8주차 과제 2: 비동기 처리 — 예매 확정 티켓 알림
+
+예매 확정 뒤의 모바일 티켓 알림을 `@Async`로 분리했다. 실제 알림 API가 없어 `NotificationClient`가 `Thread.sleep(2초)`으로 느린 외부 API를 흉내 낸다.
+
+### 결정 1 — 대상은 확정 뒤 알림 (사용자 선택)
+
+- 결제 승인은 토스 결과로 응답이 정해져 동기로 둔다. 알림은 응답을 바꾸지 않는 일이라 비동기로 뺀다
+- 구분 기준: 이 작업이 실패하면 회원에게 줄 응답이 달라지는가. 달라지면 T2 안(응답 전), 아니면 커밋 뒤
+- 대안: 환불(결과를 응답해야 해 동기), 영화 목록 캐시 미리 갱신(Caffeine 실행기 문제), 웹훅(보류 중)
+
+### 결정 2 — 커밋 후 이벤트 + 별도 빈
+
+- `ReservationService`가 확정 트랜잭션 안에서 `ReservationConfirmedEvent`를 발행만 하고, `ReservationTicketNotifier`가 `@Async` + `@TransactionalEventListener(AFTER_COMMIT)`로 받는다. 롤백된 확정에 알림이 가지 않는다
+- 이벤트에 알림 내용(영화·지점·상영관·시각·좌석)을 담는다. 알림 스레드가 DB를 다시 읽으면 2초 동안 커넥션을 쥔다
+- 리스너를 서비스 밖 빈으로 둬 내부 호출로 `@Async`가 무시되는 문제를 피한다
+- 결과 불명 정리 경로의 `confirmAfterRecovery` 분기에서도 같은 이벤트를 발행한다
+
+### 결정 3 — 알림 전용 풀, 거절은 로그 남기고 버림 (사용자 선택)
+
+- core 2 / max 4 / queue 100, `notify-` 접두사, `ContextPropagatingTaskDecorator`(traceId 전달), 종료 시 30초 대기
+- `AbortPolicy` 불가: 커밋 후 리스너의 예외가 결제 확정 요청으로 올라가 `complete()`의 catch에서 `PAYMENT_RESULT_UNKNOWN`이 된다
+- `CallerRunsPolicy` 불가: 결제 응답 스레드가 알림을 대신 돌아 비동기 의미가 없어진다
+- 예외는 `AsyncUncaughtExceptionHandler`에서 메서드·인자(이벤트 전체)를 ERROR로 남긴다. 기본 처리기는 어느 예매인지 남기지 않는다
+- 한계: 메모리 큐라 서버가 죽으면 대기 중 알림이 사라지고 재시도도 없다. 보장하려면 아웃박스 + 재처리 스케줄러. 이번 범위 밖
+
+### 측정
+
+- 같은 통합 테스트에서 `@Async`만 떼고/붙이고 측정(알림 지연 2초, 토스 mock)
+- 결제 응답 2,323ms → 321ms, 알림 완료 2,322ms → 2,363ms. 응답만 줄고 작업 시간은 그대로다
+- 알림 스레드에서 예매를 읽으면 `RESERVED` → 커밋 뒤 실행 확인
+- 로컬 앱 실제 결제 로그는 아직 찍지 않았다(테스트 로그로 대신함)
+
+### 측정 중 메모
+
+- 첫 전체 테스트에서 MySQL 테스트 컨테이너 28개가 실패했다. Docker Desktop이 꺼져 있었다. 켜고 다시 돌려 509개 통과
+- Docker Desktop은 사용자 설치(`%LOCALAPPDATA%\Programs\DockerDesktop`)라 `Program Files` 경로에 없다
+
+### 변경 파일
+
+| 파일 | 내용 |
+|---|---|
+| `AsyncConfig`(신규), `NotificationProperties`(신규) | `@EnableAsync`, 알림 풀, 거절 정책, 예외 처리기 |
+| `NotificationClient`(신규) | 가짜 외부 알림 API |
+| `ReservationConfirmedEvent`(신규), `ReservationTicketNotifier`(신규) | 이벤트와 커밋 후 비동기 리스너 |
+| `ReservationService` | 확정 두 경로에서 이벤트 발행 |
+| `application.yaml`(앱·테스트) | `notification.*`. 테스트는 지연 0 |
+| 테스트 | `ReservationTicketNotifierTest`·`AsyncConfigTest`(신규), `ReservationServiceTest` 발행 검증. 전체 509개 통과 |
+| `README.md` | 「CGV에 적용 — 예매 확정 티켓 알림」 절 |
+
+## 8주차 과제 2 후속: 알림 완료 시간 분석 + 실제 결제 확인
+
+### 원인 분석 — 완료 시간이 줄지 않고 41ms 늘어난 이유
+
+- 한 JVM에서 12회 연속 측정해 "알림 시작 전까지"와 "알림 자체"로 나눴다(임시 테스트, 커밋 안 함)
+- 3번째 실행 이후 합계: 동기 2,024~2,068ms / 비동기 2,020~2,061ms. 넘기기 비용 0.2~0.5ms. 차이 없음
+- 완료 시간 = (T1 + 토스 + T2 + 커밋) + 알림 2초. 알림은 커밋 뒤에만 시작할 수 있어 비동기로 줄일 수 없는 구조
+- 41ms는 측정 방식(서로 다른 JVM의 첫 호출 1회씩), 첫 알림의 스레드 생성(21.4ms), 당시 테스트가 알림 스레드에서 한 DB 조회가 섞인 값
+
+### 개선 — core 스레드 기동 시 생성
+
+- `setPrestartAllCoreThreads(true)`. 첫 알림 넘기기 21.4ms → 3.6ms. 비용은 기동 시 스레드 2개
+
+### 실제 결제 확인
+
+- 로컬 compose + 결제 테스트 페이지, 토스 테스트 결제(퀵계좌이체) 1건. Playwright(`playwright-core` + 설치된 Chrome)로 페이지를 조작했다. 테스트 PIN은 000000
+- 요청 1,429ms(토스 승인 1,208ms) 뒤 응답, 알림은 2초 뒤 `notify-1`에서 완료. 두 스레드 로그가 같은 traceId
+- 스크린샷: `docs/images/async/payment-confirmed.png`, `payment-log.png`
+
+### 실행 중 메모
+
+- `.env`의 토스 키가 API 개별 연동 키(`test_ck_`/`test_sk_`)로 바뀌어 있어 기동 검증에서 막혔다. `.env`는 그대로 두고, 이전 결제 세션에서 쓴 문서 공용 위젯 키를 compose 덮어쓰기 파일(scratchpad, 커밋 안 함)로 넣었다
+- 메모리 부족으로 백그라운드 로그 감시가 강제 종료됐다. Gradle 데몬을 내리고, 측정이 끝난 뒤 compose 컨테이너를 내렸다
+
+## 8주차 과제 3: 메시징 시스템 — RabbitMQ로 티켓 알림 발행·소비
+
+과제 2의 `@Async` 메모리 큐 알림을 RabbitMQ로 옮겼다. 결제 흐름(T1/토스/T2, 이벤트 발행)은 그대로다.
+
+### 결정 1 — RabbitMQ (사용자 선택)
+
+- 알림은 작업 큐(하나 받아 처리하고 끝). Kafka의 재생·여러 소비 그룹·대용량은 필요 없고, 단일 노드도 힙 0.5~1GB라 1GB EC2·로컬 메모리에 맞지 않는다
+- 건별 ack, 재시도 후 DLQ가 브로커·Spring AMQP 기능으로 된다
+- Redis Stream은 CLAUDE.md 영구 제외(Redis)라 비교만 했다
+
+### 결정 2 — 구조
+
+- Producer `ReservationTicketPublisher`: 기존 `@Async` + AFTER_COMMIT 리스너(`ReservationTicketNotifier`)가 호출. publisher confirm(simple)을 5초 기다린다. 브로커 장애가 결제 응답으로 번지지 않게 발행도 알림 풀에서 한다
+- Consumer `ReservationTicketConsumer`: `@RabbitListener`, 정상 반환 시 ack. 재시도 처음 1 + 2회(1s, 2s), `default-requeue-rejected=false`로 DLQ
+- 큐 선언은 `RabbitConfig`(durable 큐, DLX/DLQ, Jackson 3 `JacksonJsonMessageConverter`, 신뢰 패키지는 reservation dto). 반송(mandatory) 메시지는 ERROR 로그
+- 발행·소비 observation을 켜 traceId가 브로커를 건너 이어진다(실행 로그로 확인)
+- 관리자 API `ReservationTicketConsumerAdminController`: 소비자 stop/start/status(Ready·DLQ 수). `RabbitListenerEndpointRegistry`, `AmqpAdmin`
+
+### 결정 3 — 운영은 브로커 없이 (사용자 선택: 로컬만)
+
+- `notification.transport`: rabbitmq(기본) / direct(prod, 테스트 기본). `@ConditionalOnProperty`로 Publisher·Consumer·RabbitConfig·관리 API와 `ReservationTicketDirectSender`를 고른다
+- prod는 `management.health.rabbit.enabled=false`. 안 끄면 헬스 DOWN으로 배포 스크립트가 실패한다
+
+### 결정 4 — prefetch 1
+
+- 실제 실행 1회차: 소비자 2개인데 기본 prefetch 250이라 한 스레드가 쌓인 2건을 다 가져가 순서대로 처리(09:23:49, 09:23:51 모두 `-3`)
+- 2초짜리 작업이라 prefetch 1로 바꿨다. 2회차: 3건을 `-3`, `-4`가 나눠 4초에 처리(6초 → 4초)
+
+### 실제 실행
+
+- compose(db, rabbitmq, app) + Playwright로 토스 테스트 결제. 소비자 중지 → 3건 결제(응답 합계 2.54초) → Ready 3 → 재시작 → 약 4초 뒤 Ready 0, DLQ 0
+- 스크린샷 `docs/images/messaging/`: 관리 UI(중지 중 / 재시작 후), 같은 traceId 로그
+- 1회차에서 첫 결제는 위젯이 뜨기 전에 스크립트가 진행을 멈춰 결제되지 않았다(2건만 발행). 스크립트를 고쳐 2회차에 3건
+
+### 실수와 수정
+
+- 처음 메시징 테스트에서 DLQ 테스트가 실패했다. 알림이 3,365번 불렸다. `src/test/resources/application.yaml`이 메인 설정을 통째로 가려 재시도·requeue 금지·confirm 설정이 테스트에 없었고, 실패한 메시지가 끝없이 다시 큐에 들어갔다. 테스트 yaml에 같은 rabbit 설정을 넣었다
+- 운영 브로커 장애(발행 실패)는 실제로 재현하지 않았다. 설계상 `[Async]` ERROR 로그로 남고 결제 응답에는 영향이 없다
+
+### 한계
+
+- at-least-once라 알림 중복 가능, 커밋~발행 사이 유실 구간(아웃박스 필요), DLQ 자동 재발행 없음
+
+### 변경 파일
+
+| 파일 | 내용 |
+|---|---|
+| `build.gradle` | `spring-boot-starter-amqp`, `testcontainers-rabbitmq` |
+| `docker-compose.yml` | `rabbitmq:4.1-management`(5672, 15672), 앱 `RABBITMQ_HOST`·의존 |
+| `RabbitConfig`(신규) | exchange·큐·DLX/DLQ, 변환기, 반송 로그 |
+| `ReservationTicketSender`·`Publisher`·`DirectSender`·`Consumer`(신규) | 발송 방식 선택, Producer, 운영용 직접 발송, Consumer |
+| `ReservationTicketConsumerAdminService`·`Controller`·`ReservationTicketConsumerStatus`(신규) | 소비자 중지·재시작·상태 |
+| `ReservationTicketNotifier` | 직접 발송 → `ReservationTicketSender` 호출 |
+| `application.yaml`(앱·테스트) | rabbitmq 설정, transport, prod 헬스 끔 |
+| 테스트 | `ReservationTicketMessagingTest`·`RabbitMqContainerConfig`(신규). 전체 512개 통과 |
+| `README.md` | 「8주차 메시징 시스템 — RabbitMQ」 |
+
+## 8주차 과제 3 후속: 브로커 장애 재현 + README 정리
+
+### 브로커 장애 재현 — 발행이 65초 막혔다
+
+- compose에서 RabbitMQ만 내리고 테스트 결제 1건. 결제 응답 1,337ms로 정상, 그러나 커밋(09:33:48) → `[Async]` 발행 실패(09:34:53)까지 약 65초
+- 원인: 브로커가 내려가자 소비자가 재연결을 시도했고(09:33:49.975) amqp-client 기본 연결 시간 제한 60초 동안 매달렸다. 발행과 소비가 같은 `CachingConnectionFactory`라 발행 스레드가 연결 생성 잠금 뒤에서 기다렸다
+- 발행을 `@Async`로 둔 결정이 맞았다(요청 스레드였으면 결제 응답 65초). 다만 장애가 길면 알림 풀 스레드가 묶여 결국 알림을 버린다
+
+### 개선 (b8164e8)
+
+- `RabbitTemplate.setUsePublisherConnection(true)`: 발행은 별도 연결(`rabbitConnectionFactory.publisher`)
+- `spring.rabbitmq.connection-timeout: 3s`
+- 재측정: 커밋 → 발행 실패 28ms, 결제 응답 1,107ms. 브로커 재기동 시 소비자 2개 자동 재연결 확인(`rabbitmqctl list_consumers`)
+- 장애 중 발행 실패한 알림은 자동으로 다시 보내지 않는다(ERROR 로그에 내용만). 아웃박스가 필요한 한계로 남김
+
+### README 정리
+
+- 「8주차 메시징 시스템」을 「8주차 비동기 처리」 아래 「메시징 시스템 적용 — RabbitMQ」로 내렸다
+- 8주차 절 머리에 동기 → `@Async` → RabbitMQ 비교표와 절 안내를 넣었다
+- 과제 2의 한계 문단에 과제 3에서 해결한 항목을 연결했다
+
+## 8주차 과제 4: 안정적인 비동기 처리 — 중복 방지 · 실패 기록 · 트랜잭셔널 아웃박스
+
+### 결정 1 — 알림 한 건 = DB 행 하나 (엔티티 신규, 사용자 승인)
+
+- `ReservationTicketNotification`(`reservation_ticket_notification`): reservation_id 유니크, message, status(PENDING/PUBLISHED/SENDING/SENT/FAILED), attempts, last_error, published/claimed/sent_at, 인덱스 (status, created_at)
+- 메시지 본문은 `ReservationTicketMessage(notificationId)`만. `ReservationConfirmedEvent`는 지웠다(내용은 행의 message로)
+- 상태 전이는 조건부 UPDATE(JPQL @Modifying)로만 한다. 읽고 바꾸는 엔티티 메서드로는 동시 선점을 막을 수 없다
+
+### 결정 2 — 중복 처리 방지: 선점
+
+- 적용 전(과제 3 코드): 같은 메시지 5번 → 알림 5번(임시 테스트)
+- `claim`: PENDING/PUBLISHED/FAILED 또는 선점 만료(30초) SENDING일 때만 SENDING으로. 0행이면 보내지 않고 ack
+- 선점 → 발송 → 기록을 각각 짧은 트랜잭션으로 나누고 `ReservationTicketDeliverer`에는 @Transactional을 붙이지 않았다(발송 중 커넥션 점유, 선점 미커밋 방지)
+- 적용 후: 테스트에서 같은 메시지 5번 + 소비자 2개 동시 → 발송 1, 건너뜀 4, SENT/attempts 1. 실제 실행에서 SENT 알림에 메시지 3번 → 3번 모두 건너뜀
+- 남는 중복: 발송 성공 ~ SENT 커밋 사이 장애. 알림 API 멱등키로만 닫을 수 있어 README 한계로
+
+### 결정 3 — 실패 기록
+
+- 실패 시 FAILED + attempts + last_error 저장 후 다시 던짐(재시도 → DLQ는 과제 3 그대로)
+- 관리자 상태 API에 pendingNotifications, failedNotifications 추가
+- FAILED는 릴레이가 자동 재발행하지 않는다(영구 실패 무한 재시도 방지)
+
+### 결정 4 — 트랜잭셔널 아웃박스 도입 (사용자 결정)
+
+- 확정 T2(completePayment, applyRecoveredApproval의 확정 분기)에서 알림 행 INSERT → 커밋 후 @Async 즉시 발행, confirm 받으면 PUBLISHED
+- `ReservationTicketRelay`: 10초마다 10초 넘은 PENDING, 선점 만료 SENDING 재발행. 한 건 실패하면 회차 중단
+- 스케줄러 풀 2(결과 불명 결제 정리와 분리)
+- 운영 direct 모드도 같은 행·릴레이를 쓴다(DirectSender가 deliverer 직접 호출)
+- 트레이드오프: T2 INSERT 1건, 10초 폴링, 중복 발행(→ 선점이 전제). 중복 방지용 행이 어차피 필요해 추가 비용이 작다고 판단
+- 넣지 않은 것: CDC, SENT 행 정리 배치, 다중 인스턴스용 SKIP LOCKED
+
+### 실제 실행
+
+- RabbitMQ 내린 채 결제(10:10:23) → 즉시 발행 실패 → 릴레이 4회 실패 → 10:11:00 재기동 → 10:11:18 릴레이 성공 → 10:11:20 SENT(attempts 1). 과제 3에서는 같은 상황에서 알림이 사라졌다
+- 이미지: `docs/images/reliability/outbox-relay.png`
+
+### 테스트
+
+- `ReservationTicketMessagingTest`: 중복 5번, 실패 기록(FAILED/attempts 3), 발행 실패 → 릴레이 복구, 롤백 시 행·메시지 없음 추가. 6개
+- 커밋하는 통합 테스트의 정리 순서에 알림 행 삭제 추가(FK)
+- 전체 515개 중 `RefreshTokenScenarioTest` 1건이 한 번 실패했다. MySQL이 나노초를 마이크로초로 반올림해 상한을 0.5µs 넘은 기존 시각 비교 문제로, 다시 돌리면 통과한다. 이번 변경과 무관해 고치지 않았다
+
+### 변경 파일
+
+| 파일 | 내용 |
+|---|---|
+| `ReservationTicketNotification`·`TicketNotificationStatus`·`ReservationTicketNotificationRepository`(신규) | 알림 행, 상태, 조건부 UPDATE·릴레이 조회 |
+| `ReservationTicketNotificationService`·`ReservationTicketDeliverer`·`ReservationTicketRelay`(신규) | 상태 전이 트랜잭션, 선점→발송→기록, 릴레이 |
+| `ReservationTicketMessage`·`ReservationTicketDelivery`(신규), `ReservationConfirmedEvent`(삭제) | 메시지·발송 내용 |
+| `ReservationService` | 확정 시 알림 행 저장 + 이벤트 |
+| `ReservationTicketSender`·`Publisher`·`DirectSender`·`Consumer`·`Notifier`, 관리 상태 | id 기반으로 변경, PUBLISHED 기록, 건수 추가 |
+| `application.yaml` | 스케줄러 풀 2 |
+| `README.md` | 개요 표에 과제 4, 「안정적인 비동기 처리」 절 |

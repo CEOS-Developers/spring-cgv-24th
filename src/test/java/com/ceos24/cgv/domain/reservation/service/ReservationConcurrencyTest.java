@@ -87,6 +87,7 @@ class ReservationConcurrencyTest {
         RaceGate.disarmAll();
         transactionTemplate.executeWithoutResult(status -> {
             em.createQuery("delete from ReservationSeat").executeUpdate();
+            em.createQuery("delete from ReservationTicketNotification").executeUpdate();
             em.createQuery("delete from Reservation").executeUpdate();
             em.createQuery("delete from Screening").executeUpdate();
             em.createQuery("delete from Theater").executeUpdate();
