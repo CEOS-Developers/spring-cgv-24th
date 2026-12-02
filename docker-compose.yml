@@ -22,8 +22,10 @@ services:
   redis:
     image: redis:7-alpine
     container_name: cgv-redis
-    # 캐시 전용이라 디스크에 저장하지 않는다 (재시작하면 캐시는 비워지고 DB에서 다시 채워짐)
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    # 알림 메시지(Stream)가 재시작에도 남도록 AOF를 켠다 (기본 fsync 주기는 1초)
+    command: ["redis-server", "--save", "", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
@@ -101,6 +103,7 @@ services:
 
 volumes:
   db-data:
+  redis-data:
   prometheus-data:
   grafana-data:
 

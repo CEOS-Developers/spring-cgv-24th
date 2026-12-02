@@ -4,6 +4,7 @@ import com.ceos24.cgv.domain.notification.event.PaymentCompletedEvent;
 import com.ceos24.cgv.global.config.AsyncConfig;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
@@ -12,6 +13,7 @@ import org.springframework.transaction.event.TransactionalEventListener;
 @Slf4j
 @Component
 @RequiredArgsConstructor
+@ConditionalOnProperty(name = "notification.transport", havingValue = "async", matchIfMissing = true)
 public class PaymentNotificationListener {
 
     private final MailSender mailSender;
