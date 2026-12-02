@@ -6,6 +6,7 @@ import com.ceos.cgv.domain.movie.repository.MovieRepository;
 import com.ceos.cgv.domain.reservation.entity.Reservation;
 import com.ceos.cgv.domain.reservation.entity.ReservedSeat;
 import com.ceos.cgv.domain.reservation.enums.ReservationStatus;
+import com.ceos.cgv.domain.reservation.event.ReservationConfirmedEvent;
 import com.ceos.cgv.domain.reservation.repository.ReservationRepository;
 import com.ceos.cgv.domain.reservation.service.seat.ReservationSeatLifecycle;
 import com.ceos.cgv.domain.reservation.service.seat.ScreeningSeatLockService;
@@ -17,6 +18,7 @@ import jakarta.persistence.LockTimeoutException;
 import jakarta.persistence.PersistenceException;
 import jakarta.persistence.PessimisticLockException;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.stereotype.Service;
@@ -40,6 +42,7 @@ public class ReservationPaymentService {
     private final ScreeningSeatLockService seatLockService;
     private final EntityManager entityManager;
     private final Clock seatHoldClock;
+    private final ApplicationEventPublisher eventPublisher;
 
     public PaymentReservationSnapshot lockOwned(Long reservationId, Long userId) {
         Reservation reservation = owned(reservationId, userId);
@@ -76,6 +79,8 @@ public class ReservationPaymentService {
         List<ScreeningSeat> seats = lockSeats(reservation, reservation.getReservedSeats());
         ReservationSeatLifecycle.verifyOccupancy(seats, reservation);
         reservation.confirmPayment();
+        // 상태가 실제로 바뀐 경우에만 발행한다. 알림 리스너는 이 트랜잭션이 커밋된 뒤에 실행된다.
+        eventPublisher.publishEvent(new ReservationConfirmedEvent(reservationId, userId, seatHoldClock.instant()));
     }
 
     public void releaseFailedPayment(Long reservationId, Long userId) {
