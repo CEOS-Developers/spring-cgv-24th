@@ -3002,3 +3002,102 @@ Spring의 캐시 advice를 서비스 트랜잭션 advice보다 먼저 실행하�
 
 혼합 모드의 96.67%는 “같은 키를 30번 읽고 처음 한 번만 미스”인 반복 조회 시나리오의 값이다. 실제 사용자 트래픽의 적중률을 측정한 값으로 해석하지 않는다. 적중·미적중 메트릭도 Redis 서버 전체가 아닌 해당 앱의 캐시 통계이다.
 
+# 8주차 미션 · 비동기 예매 확정 알림
+
+## 1. 동기·비동기, 블로킹·논블로킹
+
+동기와 비동기는 결과를 전달하는 방식의 차이다. 동기 호출에서는 호출의 반환 시점에 결과를 확인한다. 비동기 호출에서는 먼저 작업을 맡기고 나중에 콜백이나 `Future` 등으로 완료를 확인한다. 블로킹과 논블로킹은 호출한 스레드가 결과나 준비 상태를 기다리며 멈추는지에 관한 차이다.
+
+| 조합 | 예시 | 스레드가 하는 일 |
+| --- | --- | --- |
+| 동기·블로킹 | JDBC 조회 | 호출 스레드가 DB 결과가 돌아올 때까지 기다린다. |
+| 동기·논블로킹 | 논블로킹 `SocketChannel.read()` | 호출 스레드가 바로 현재 읽을 수 있는 바이트 수를 받는다. 준비되지 않았으면 `0`을 받는다. |
+| 비동기·블로킹 | `@Async` 작업에서 JDBC 조회 | 요청 스레드는 작업을 맡기고, 작업 스레드가 DB 결과를 기다린다. |
+| 비동기·논블로킹 | `WebClient`에 `subscribe()`로 콜백 등록 | 네트워크 응답은 이벤트 루프로 도착하고, 결과는 등록한 콜백으로 전달된다. |
+
+Spring에서 `@EnableAsync`를 활성화하면, 기본 프록시 방식에서 `@Async` 메서드 호출을 가로채 지정된 `Executor`에 제출한다. 동일 빈 안에서 `this.submit()`으로 호출하면 프록시를 우회하는 self-invocation이 발생한다. 이 프로젝트는 트랜잭션 이벤트 리스너와 `ReservationNotificationAsyncDispatcher`를 별도 빈으로 두고 프록시를 통해 호출한다. 작업에는 예매 ID만 전달하고, 알림 저장 트랜잭션은 작업을 수행하는 쪽에서 시작한다. [Spring `@Async` 문서](https://docs.spring.io/spring-framework/reference/integration/scheduling.html#scheduling-annotation-support-async)
+
+전용 `ThreadPoolTaskExecutor`에는 `corePoolSize=2`, `maxPoolSize=4`, `queueCapacity=16`을 실험 시작값으로 사용했다. 동시 작업이 코어 크기에 도달하면 다음 작업은 큐로 들어간다. 큐가 가득 차면 최대 크기까지 스레드를 늘리고, 거기까지 가득 차면 새 제출을 거절한다. 스레드 수를 정할 때 CPU, DB 커넥션 수, 외부 서비스 동시 요청 한도, 큐 대기시간을 함께 봐야 한다. `void` 작업의 실행 예외는 `AsyncUncaughtExceptionHandler`에서 기록하고, 제출 거절은 리스너에서 예매 ID와 함께 기록한다. `async`에서 실행 중 프로세스가 종료되거나 제출이 거절된 작업은 메모리 큐와 함께 유실될 수 있다. [Spring 실행기 설정](https://docs.spring.io/spring-framework/reference/integration/scheduling.html#scheduling-task-namespace)
+
+## 2. 영화 예매 확정과 알림 생성
+
+`POST /api/me/payments/confirm`은 토스 승인 결과 검증, 결제 상태 반영, 좌석이 확보된 예매의 확정까지 완료한 뒤 응답한다. 사용자가 응답 직후에도 확정된 예매를 조회할 수 있어야 하기 때문이다. 알림은 확정 사실을 전달하는 후속 작업이라 응답과 독립적으로 처리할 수 있다. 이번 구현에서는 `reservation_notification`에 알림 한 건이 커밋되면 작업이 완료된 것으로 정의했다.
+
+`ReservationPaymentHandler.afterApproval()`에서 예매를 확정한 다음 `ReservationConfirmedEvent`를 발행한다. 이 호출은 `PaymentTransactionService.complete()`의 승인 트랜잭션 안에서 이루어진다. 매점 결제에는 매점 전용 핸들러가 사용되며, 동일한 멱등키로 이미 성공한 승인 결과를 재조회할 때는 승인 핸들러가 다시 실행되지 않는다.
+
+| 모드 | 실행 방식 |
+| --- | --- |
+| `sync` | `AFTER_COMMIT` 리스너가 요청 스레드에서 알림을 저장할 때까지 기다린다. 실험의 기준값으로 사용한다. |
+| `async` | `AFTER_COMMIT` 리스너가 전용 스레드 풀에 작업을 제출한다. 기본 모드이며 Redis 없이 실행할 수 있다. |
+| `stream` | `BEFORE_COMMIT` 리스너가 승인 트랜잭션에 Outbox 행을 추가하고, 별도 스케줄러가 발행 및 소비를 진행한다. |
+
+세 모드에서 동일한 알림 서비스를 사용한다. `cgv.notification.simulated-delay`로 작업 지연을 재현할 수 있으며 기본값은 `0ms`다. 알림 저장은 자체 트랜잭션에서 커밋된다. [Spring 트랜잭션 이벤트 문서](https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html)
+
+## 3. Redis Streams와 Transactional Outbox
+
+RabbitMQ는 교환기와 바인딩을 사용한 메시지 라우팅에 적합하고, Kafka는 파티션에 저장된 이벤트 로그를 여러 이용자가 재처리하기에 적합하다. 이번 작업에는 예매 알림을 한 소비자 그룹이 처리하고, 중단 이후 이어서 읽으며, 처리 완료를 확인할 수 있는 기능이 필요했다. 이미 프로젝트에 Redis 의존성과 연결 설정이 있어 Redis Streams로 구현했다. [RabbitMQ Exchanges](https://www.rabbitmq.com/docs/exchanges) · [Apache Kafka](https://kafka.apache.org/intro/) · [Spring Data Redis Streams](https://docs.spring.io/spring-data/redis/reference/redis/redis-streams.html)
+
+1. 예매 승인 트랜잭션에서 결제 결과, 예매 확정 상태, `reservation_notification_outbox` 행을 커밋한다. 롤백되면 셋이 함께 취소된다.
+2. Producer인 `ReservationNotificationOutboxRelay`는 발행할 행을 조회하고, 시도 번호와 임대 만료 시간을 DB에서 갱신해 가져간다. DB 잠금은 Redis 호출 전에 해제된다. `XADD` 성공 후에 `published_at`을 기록한다.
+3. Consumer인 `ReservationNotificationStream`은 `cgv:reservation:confirmed` Stream의 `reservation-notifications` 그룹에서 메시지를 읽는다. 새 그룹은 `0-0`에서 시작하므로 그룹 생성 전에 발행된 메시지도 읽을 수 있다.
+4. Consumer가 알림을 저장해 커밋한 뒤 `XACK`한다. `UNIQUE(reservation_id, notification_type)`과 원자적 upsert를 사용해 같은 이벤트가 여러 번 처리돼도 기존 `CONFIRMED` 알림을 한 건 유지한다.
+
+| 실패 지점 | 처리 방식 |
+| --- | --- |
+| 예매 승인 트랜잭션 롤백 | Outbox 기록도 롤백되어 확정 알림이 발행되지 않는다. |
+| 예매 승인 커밋 후 `XADD` 실패 | Outbox에 마지막 오류 유형과 다음 시각을 저장하고 기본 5초 뒤 재시도한다. 프로세스가 발행 중 종료되면 임대가 만료된 뒤 다른 실행이 가져갈 수 있다. |
+| `XADD` 성공 후 발행 완료 표시 실패 | 다시 발행될 수 있다. 소비 시 DB 유니크 제약이 중복 알림 생성을 막는다. |
+| Consumer 처리 실패 또는 ACK 전 종료 | 읽은 메시지가 Pending Entries List에 남는다. Redis 6.2 이상에서 `XPENDING IDLE`로 오래된 항목을 찾고 `XCLAIM`으로 회수해 처리한다. 실패 원인은 메시지 ID와 함께 로그에 남긴다. |
+
+Consumer가 중단된 동안 아직 읽지 않은 메시지는 재개 시 일반 그룹 읽기로 처리한다. 읽었지만 ACK하지 않은 메시지는 Pending 회수 대상이다. Redis에 이미 발행 완료된 데이터를 재시작 뒤 유지하려면 Redis 영속화가 필요하다. 아래 실행 예시는 AOF와 데이터 볼륨을 사용한다. 실패한 메시지는 성공할 때까지 재시도하며, 메시지와 발행 완료 Outbox 행은 실험 확인을 위해 보관된다. 실제 배포에서는 보존 기간과 반복 실패 처리 기준을 정해야 한다. [Redis `XREADGROUP`](https://redis.io/docs/latest/commands/xreadgroup/) · [Redis `XPENDING`](https://redis.io/docs/latest/commands/xpending/) · [Redis `XCLAIM`](https://redis.io/docs/latest/commands/xclaim/) · [Redis 영속화](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
+
+## 4. 실행 및 검증 방법
+
+Java 21에서 실행한다. 로컬 앱 실행에는 기존 MySQL과 `.env` 설정을 사용한다. 통합 테스트는 H2를 사용하며 토스 승인 결과는 모의 응답으로 대체한다.
+
+```powershell
+# Stream 모드용 Redis를 기존 캐시 Redis와 별도 포트에서 실행
+docker run -d --name cgv-notification-redis -p 127.0.0.1:16389:6379 -v cgv-notification-redis:/data redis:7.4-alpine redis-server --appendonly yes --maxmemory-policy noeviction
+
+# Producer만 실행하고 예매 결제를 승인한 뒤 앱을 종료
+.\gradlew.bat bootRun --args="--cgv.notification.mode=stream --spring.data.redis.port=16389 --spring.data.redis.timeout=2s --cgv.notification.stream.consumer-enabled=false"
+
+# Redis를 유지한 채 Consumer도 실행
+.\gradlew.bat bootRun --args="--cgv.notification.mode=stream --spring.data.redis.port=16389 --spring.data.redis.timeout=2s"
+
+# 동기·비동기 HTTP 측정 및 실제 Redis 장애·중복 시나리오 재현
+$env:CGV_REDIS_TEST_PORT = '16389'
+.\gradlew.bat test --rerun --tests '*ReservationNotificationFlowTest'
+```
+
+`CGV_REDIS_TEST_PORT` 값이 지정되면 테스트가 해당 포트의 로컬 Redis에 연결해 Stream 동작을 확인한다. Stream 테스트는 실행마다 고유 키를 사용한다. Gradle 테스트 결과에서 `WEEK8` 출력으로 확인한 시나리오와 시간을 볼 수 있다.
+
+### 동기와 `@Async` 측정 결과
+
+로컬 Tomcat에서 JWT를 붙여 실제 HTTP 승인 요청을 보냈다. Java 21, H2의 MySQL 호환 모드, 모의 토스 승인 응답, 알림 지연 `1s`를 사용했다. 모드당 준비 요청 한 번을 제외하고 순차 요청 세 번을 측정했다. 알림 완료 시간은 요청 시작부터 커밋된 알림 행을 확인할 때까지이며, DB 조회는 20ms 간격으로 수행했다.
+
+| 모드 | HTTP 응답 시간 (ms) | HTTP 중앙값 | 알림 완료 시간 (ms) | 알림 완료 중앙값 |
+| --- | --- | ---: | --- | ---: |
+| 동기 | 1,061 / 1,054 / 1,056 | 1,056 ms | 1,061 / 1,055 / 1,057 | 1,057 ms |
+| `@Async` | 51 / 37 / 42 | 42 ms | 1,076 / 1,060 / 1,062 | 1,062 ms |
+
+이 실험에서 HTTP 응답 중앙값은 1,014ms 줄었고 알림 완료 중앙값은 양쪽 모두 약 1.06초였다. 동기 작업의 저장 로그에는 `http-nio-...-exec-*`, 비동기 작업에는 `reservation-notification-*`가 출력됐다. 작업을 요청에서 분리하면 사용자가 기다리는 시간은 줄어든다. 실제 완료 시간은 작업 소요 시간과 큐 대기에 따라 달라진다.
+
+### Redis Streams와 Outbox 검증 결과
+
+로컬 Redis 8.4.7과 H2에서 [예매 알림 통합 테스트](src/test/java/com/ceos24/cgv/domain/reservation/notification/ReservationNotificationFlowTest.java)를 실행했다. 발행 실패는 Stream 키에 임시로 문자열을 넣어 `XADD`가 거절되는 상황을 만들었다. 저장 실패는 테스트 DB에서 알림 테이블 이름을 임시 변경해, 해당 메시지의 전달 횟수가 2회 이상인 것을 확인한 뒤 테이블을 복구했다.
+
+```text
+WEEK8 rollback: approval=502, reservation=PENDING_PAYMENT, outbox rows=0
+WEEK8 publish failure: approval=200, outbox remains queued, notification rows=0
+WEEK8 consumer disabled: stream entries=1, notification rows=0
+WEEK8 consumer resumed: notification rows=1, pending=0
+WEEK8 duplicate XADDs acknowledged: stream entries=3, notification rows=1
+WEEK8 notification write failed: pending=1, delivery count >= 2
+WEEK8 pending entry reclaimed: notification rows=1, pending=0
+```
+
+Redis 통합 테스트를 켠 전체 Gradle 테스트 156건과 결제 데모 JavaScript 테스트 8건이 통과했다.
+
+이 실험에서 발행 성공, 알림 저장 성공, ACK를 각각 확인해야 한다는 점을 배웠다. Outbox는 승인 커밋과 발행 사이의 실패를 복구하고, 알림 테이블의 유니크 제약은 발행 재시도나 ACK 전 재전달에서 같은 알림을 한 건으로 유지한다.
+

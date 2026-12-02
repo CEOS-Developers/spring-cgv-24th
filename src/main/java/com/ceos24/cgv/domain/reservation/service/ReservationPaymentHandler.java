@@ -4,16 +4,19 @@ import com.ceos24.cgv.domain.payment.entity.Payment;
 import com.ceos24.cgv.domain.payment.entity.PaymentTargetType;
 import com.ceos24.cgv.domain.payment.service.target.PaymentTargetHandler;
 import com.ceos24.cgv.domain.reservation.entity.ReservationStatus;
+import com.ceos24.cgv.domain.reservation.notification.ReservationConfirmedEvent;
 import com.ceos24.cgv.domain.reservation.repository.ReservationRepository;
 import com.ceos24.cgv.global.apiPayload.code.ErrorCode;
 import com.ceos24.cgv.global.exception.BusinessException;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
 
 @Component
 @RequiredArgsConstructor
 public class ReservationPaymentHandler implements PaymentTargetHandler {
     private final ReservationRepository reservations;
+    private final ApplicationEventPublisher events;
 
     @Override
     public PaymentTargetType type() { return PaymentTargetType.RESERVATION; }
@@ -38,7 +41,11 @@ public class ReservationPaymentHandler implements PaymentTargetHandler {
     }
 
     @Override
-    public void afterApproval(Payment payment) { payment.getReservation().confirm(); }
+    public void afterApproval(Payment payment) {
+        var reservation = payment.getReservation();
+        reservation.confirm();
+        events.publishEvent(new ReservationConfirmedEvent(reservation.getId()));
+    }
 
     @Override
     public void afterPartialCancellation(Payment payment) {
