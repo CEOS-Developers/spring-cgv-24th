@@ -3,6 +3,7 @@ package com.ceos.cgv.domain.notification.outbox.relay;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import com.ceos.cgv.domain.notification.config.NotificationOutboxProperties;
 import com.ceos.cgv.domain.notification.messaging.NotificationPublishException;
+import com.ceos.cgv.domain.notification.messaging.NotificationPublishFailure;
 import com.ceos.cgv.domain.notification.messaging.ReservationNotificationMessage;
 import com.ceos.cgv.domain.notification.outbox.NotificationOutbox;
 import com.ceos.cgv.domain.notification.outbox.NotificationOutboxEventType;
@@ -38,7 +39,7 @@ class NotificationOutboxRelayIntegrationTest extends BrokerlessRabbitmqModeFixtu
     @Test
     void 발행이_실패하면_PENDING으로_남아_백오프_뒤에_다시_시도하고_성공하면_PUBLISHED가_된다() {
         NotificationOutbox saved = pending(41L);
-        doThrow(new NotificationPublishException("broker down")).when(publisher).publish(any());
+        doThrow(new NotificationPublishException("broker down", NotificationPublishFailure.PERMANENT)).when(publisher).publish(any());
         Instant beforeFirstTry = Instant.now();
 
         assertThat(relay.relayPending()).isZero();
@@ -74,7 +75,7 @@ class NotificationOutboxRelayIntegrationTest extends BrokerlessRabbitmqModeFixtu
     @Test
     void 최대_시도_횟수만큼_실패하면_FAILED로_두고_ERROR_로그를_남기며_더_시도하지_않는다() {
         NotificationOutbox saved = pending(41L);
-        doThrow(new NotificationPublishException("broker down")).when(publisher).publish(any());
+        doThrow(new NotificationPublishException("broker down", NotificationPublishFailure.PERMANENT)).when(publisher).publish(any());
 
         try (LogEventCapture logs = LogEventCapture.of(NotificationOutboxRecorder.class)) {
             for (int attempt = 1; attempt <= properties.maxAttempts(); attempt++) {
@@ -103,7 +104,7 @@ class NotificationOutboxRelayIntegrationTest extends BrokerlessRabbitmqModeFixtu
     void 한_행이_실패하면_이번_주기의_나머지는_미루고_다음_주기에_백오프_중인_행을_건너뛰고_발행한다() {
         NotificationOutbox first = pending(41L);
         NotificationOutbox second = pending(42L);
-        doThrow(new NotificationPublishException("broker down")).doNothing().when(publisher).publish(any());
+        doThrow(new NotificationPublishException("broker down", NotificationPublishFailure.PERMANENT)).doNothing().when(publisher).publish(any());
 
         assertThat(relay.relayPending()).isZero();
 

@@ -61,7 +61,11 @@ cgv:
       relay-enabled: true
       relay-delay: 1s
       batch-size: 50
-      # 이 횟수만큼 발행에 실패한 행은 FAILED 로 두고 ERROR 로그를 남긴다. 실패 뒤 대기는 1초에서 시작해 두 배씩 늘어 60초에서 멈춘다.
+      # 시도 횟수가 이 값에 이른 시점에 영구 성격의 실패(브로커의 거절, 라우팅 실패, 읽을 수 없는 payload)를 만나면
+      # FAILED 로 두고 ERROR 로그를 남긴다. 브로커가 내려가 있어서 생긴 실패(연결 실패, confirm 타임아웃)는 횟수로 포기하지 않고
+      # 계속 다시 시도한다. 실패 뒤 대기는 1초에서 시작해 두 배씩 늘어 60초에서 멈춘다.
       max-attempts: 10
       initial-backoff: 1s
       max-backoff: 60s
+      # 릴레이 한 주기가 행을 발행하는 데 쓸 수 있는 시간. 행과 행 사이에서 확인하므로 마지막 행의 연결/confirm 대기만큼은 넘을 수 있다.
+      relay-max-duration: 10s
