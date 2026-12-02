@@ -65,6 +65,25 @@ class NotificationDeliveryServiceIntegrationTest extends BrokerlessRabbitmqModeF
     }
 
     @Test
+    void 발송한_뒤_이력_저장이_같은_이벤트_이력_없이_무결성_위반으로_실패하면_예외_없이_기록하지_못한_것으로_ack_한다() {
+        ReservationNotificationMessage message = message();
+        // 같은 이벤트의 이력은 없지만 이 예매 번호의 행은 DB 가 거절하게 만들어 실제 무결성 위반을 낸다.
+        jdbc.execute("ALTER TABLE notification_delivery ADD CONSTRAINT ck_test_reject_reservation CHECK (reservation_id <> 41)");
+        try (LogEventCapture logs = LogEventCapture.of(NotificationDeliveryService.class)) {
+            assertThat(service.deliver(message)).isEqualTo(DeliveryOutcome.SENT_UNRECORDED);
+
+            assertThat(logs.eventsNamed("notification_sent_unrecorded")).hasSize(1);
+            assertThat(keyValue(logs.eventsNamed("notification_sent_unrecorded").getFirst(), "reason"))
+                    .isEqualTo("integrity_violation_without_history");
+        } finally {
+            jdbc.execute("ALTER TABLE notification_delivery DROP CONSTRAINT ck_test_reject_reservation");
+        }
+
+        verify(sender, times(1)).send(any());
+        assertThat(rowsFor(message)).isZero();
+    }
+
+    @Test
     void 발송이_실패하면_이력을_남기지_않고_예외를_다시_던져_재시도할_수_있게_한다() {
         ReservationNotificationMessage message = message();
         doThrow(new IllegalStateException("provider down")).when(sender).send(any());

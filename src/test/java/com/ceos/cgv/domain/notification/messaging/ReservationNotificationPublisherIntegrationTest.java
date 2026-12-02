@@ -59,7 +59,8 @@ class ReservationNotificationPublisherIntegrationTest extends RabbitmqBrokerFixt
             ReservationNotificationMessage message = message();
 
             assertThatThrownBy(() -> publisher.publish(message))
-                    .isInstanceOf(NotificationPublishException.class)
+                    .isInstanceOfSatisfying(NotificationPublishException.class, exception ->
+                            assertThat(exception.getFailure()).isEqualTo(NotificationPublishFailure.PERMANENT))
                     .hasMessageContaining("not routed")
                     .hasMessageContaining(message.eventId());
             assertThat(readyMessages(NotificationTopology.RESERVATION_CONFIRMED_QUEUE)).isZero();

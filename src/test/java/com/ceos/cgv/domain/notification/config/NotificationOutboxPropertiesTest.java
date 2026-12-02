@@ -1,8 +1,11 @@
 package com.ceos.cgv.domain.notification.config;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
 
 import java.time.Duration;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -34,5 +37,31 @@ class NotificationOutboxPropertiesTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new NotificationOutboxProperties(50, 10, null, Duration.ofSeconds(1), Duration.ofSeconds(10)))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void 릴레이_처리_시간_상한은_0보다_커야_한다() {
+        assertThatThrownBy(() -> new NotificationOutboxProperties(50, 10, Duration.ofSeconds(1), Duration.ofSeconds(60), Duration.ZERO))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new NotificationOutboxProperties(50, 10, Duration.ofSeconds(1), Duration.ofSeconds(60), Duration.ofSeconds(-1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new NotificationOutboxProperties(50, 10, Duration.ofSeconds(1), Duration.ofSeconds(60), null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(new NotificationOutboxProperties(50, 10, Duration.ofSeconds(1), Duration.ofSeconds(60), Duration.ofMillis(1))
+                .relayMaxDuration()).isEqualTo(Duration.ofMillis(1));
+    }
+
+    @Test
+    void 릴레이_처리_시간_상한은_기본_10초이고_relay_max_duration_으로_바꾼다() {
+        assertThat(bind(Map.of()).relayMaxDuration()).isEqualTo(Duration.ofSeconds(10));
+        assertThat(bind(Map.of("cgv.notification.outbox.relay-max-duration", "3s")).relayMaxDuration())
+                .isEqualTo(Duration.ofSeconds(3));
+        assertThatThrownBy(() -> bind(Map.of("cgv.notification.outbox.relay-max-duration", "0s")))
+                .isInstanceOf(RuntimeException.class);
+    }
+
+    private static NotificationOutboxProperties bind(Map<String, String> source) {
+        return new Binder(new MapConfigurationPropertySource(source))
+                .bindOrCreate("cgv.notification.outbox", NotificationOutboxProperties.class);
     }
 }
