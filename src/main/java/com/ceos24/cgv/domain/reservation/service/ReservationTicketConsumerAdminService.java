@@ -1,6 +1,7 @@
 package com.ceos24.cgv.domain.reservation.service;
 
 import com.ceos24.cgv.domain.reservation.dto.ReservationTicketConsumerStatus;
+import com.ceos24.cgv.domain.reservation.entity.TicketNotificationStatus;
 import com.ceos24.cgv.global.config.RabbitConfig;
 import lombok.RequiredArgsConstructor;
 import org.springframework.amqp.core.AmqpAdmin;
@@ -19,6 +20,7 @@ public class ReservationTicketConsumerAdminService {
 
     private final RabbitListenerEndpointRegistry listenerRegistry;
     private final AmqpAdmin amqpAdmin;
+    private final ReservationTicketNotificationService notificationService;
 
     public ReservationTicketConsumerStatus stop() {
         container().stop();
@@ -33,7 +35,9 @@ public class ReservationTicketConsumerAdminService {
     public ReservationTicketConsumerStatus status() {
         return new ReservationTicketConsumerStatus(container().isRunning(),
                 messageCount(RabbitConfig.RESERVATION_TICKET_QUEUE),
-                messageCount(RabbitConfig.RESERVATION_TICKET_DLQ));
+                messageCount(RabbitConfig.RESERVATION_TICKET_DLQ),
+                notificationService.countByStatus(TicketNotificationStatus.PENDING),
+                notificationService.countByStatus(TicketNotificationStatus.FAILED));
     }
 
     private MessageListenerContainer container() {

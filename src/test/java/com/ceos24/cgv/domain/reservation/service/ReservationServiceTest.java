@@ -19,11 +19,13 @@ import com.ceos24.cgv.domain.reservation.entity.AudienceType;
 import com.ceos24.cgv.domain.reservation.entity.Reservation;
 import com.ceos24.cgv.domain.reservation.repository.ReservationRepository;
 import com.ceos24.cgv.domain.reservation.repository.ReservationSeatRepository;
+import com.ceos24.cgv.domain.reservation.repository.ReservationTicketNotificationRepository;
+import com.ceos24.cgv.domain.reservation.entity.ReservationTicketNotification;
 import com.ceos24.cgv.domain.reservation.repository.ReservationSeatRepository.SeatPositionProjection;
 import com.ceos24.cgv.domain.reservation.entity.ReservationSeat;
 import com.ceos24.cgv.domain.reservation.entity.ReservationStatus;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCancelAttempt;
-import com.ceos24.cgv.domain.reservation.dto.ReservationConfirmedEvent;
+import com.ceos24.cgv.domain.reservation.dto.ReservationTicketMessage;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCreateRequest;
 import com.ceos24.cgv.domain.reservation.dto.ReservationDetailRow;
 import com.ceos24.cgv.domain.reservation.dto.ReservationPaymentAttempt;
@@ -81,6 +83,7 @@ class ReservationServiceTest {
     @Mock ReservationSeatRepository reservationSeatRepository;
     @Mock PaymentRepository paymentRepository;
     @Mock PaymentCancelRepository paymentCancelRepository;
+    @Mock ReservationTicketNotificationRepository ticketNotificationRepository;
     @Mock ApplicationEventPublisher eventPublisher;
 
     ReservationService service;
@@ -89,7 +92,8 @@ class ReservationServiceTest {
     void setUp() {
         Clock clock = Clock.fixed(NOW.atZone(ZONE).toInstant(), ZONE);
         service = new ReservationService(reservationRepository, screeningRepository,
-                userRepository, reservationSeatRepository, paymentRepository, paymentCancelRepository, clock, eventPublisher);
+                userRepository, reservationSeatRepository, paymentRepository, paymentCancelRepository,
+                ticketNotificationRepository, clock, eventPublisher);
     }
 
     // ─── create ───────────────────────────────────────────────────────────────
@@ -432,6 +436,7 @@ class ReservationServiceTest {
         TossPayment approved = TestFixtures.approvedToss("tgen_test_key", payment.getOrderId(), 14000,
                 NOW.atZone(ZONE).toOffsetDateTime().withOffsetSameInstant(ZoneOffset.ofHours(9)));
 
+        given(ticketNotificationRepository.save(any())).willAnswer(inv -> inv.getArgument(0));
         ReservationResponse response = service.completePayment(attemptOf(payment, hold, NOW.plusMinutes(10)), approved);
 
         // 잠금보다 먼저 읽으면 InnoDB 스냅샷이 그때 잡혀, 정리가 커밋한 결제 상태를 보지 못한다
@@ -444,11 +449,12 @@ class ReservationServiceTest {
         assertThat(payment.getPaymentKey()).isEqualTo("tgen_test_key");
         assertThat(payment.getMethod()).isEqualTo("카드");
         assertThat(payment.getApprovedAt()).isEqualTo(NOW);
-        // 알림은 커밋 뒤 리스너가 보낸다. 여기서는 확정과 같은 트랜잭션에서 발행만 하는지 본다
-        ArgumentCaptor<ReservationConfirmedEvent> event = ArgumentCaptor.forClass(ReservationConfirmedEvent.class);
-        verify(eventPublisher).publishEvent(event.capture());
-        assertThat(event.getValue().reservationId()).isEqualTo(1L);
-        assertThat(event.getValue().seatLabels()).containsExactly("A1");
+        // 알림은 확정과 같은 트랜잭션에 행으로 저장하고(아웃박스), 커밋 뒤 바로 보낼 수 있게 이벤트만 발행한다
+        ArgumentCaptor<ReservationTicketNotification> saved = ArgumentCaptor.forClass(ReservationTicketNotification.class);
+        verify(ticketNotificationRepository).save(saved.capture());
+        assertThat(saved.getValue().getReservation()).isSameAs(hold);
+        assertThat(saved.getValue().getMessage()).endsWith("좌석 A1");
+        verify(eventPublisher).publishEvent(any(ReservationTicketMessage.class));
     }
 
     @Test

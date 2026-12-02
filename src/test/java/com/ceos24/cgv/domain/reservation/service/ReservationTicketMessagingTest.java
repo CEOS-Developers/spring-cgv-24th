@@ -8,9 +8,12 @@ import com.ceos24.cgv.domain.payment.dto.PaymentConfirmRequest;
 import com.ceos24.cgv.domain.payment.dto.PaymentOrderResponse;
 import com.ceos24.cgv.domain.reservation.dto.ReservationResponse;
 import com.ceos24.cgv.domain.reservation.dto.ReservationTicketConsumerStatus;
+import com.ceos24.cgv.domain.reservation.dto.ReservationTicketMessage;
 import com.ceos24.cgv.domain.reservation.entity.AudienceType;
 import com.ceos24.cgv.domain.reservation.entity.Reservation;
 import com.ceos24.cgv.domain.reservation.entity.ReservationStatus;
+import com.ceos24.cgv.domain.reservation.entity.ReservationTicketNotification;
+import com.ceos24.cgv.domain.reservation.entity.TicketNotificationStatus;
 import com.ceos24.cgv.domain.screening.entity.Screening;
 import com.ceos24.cgv.domain.user.entity.User;
 import com.ceos24.cgv.global.client.NotificationClient;
@@ -25,6 +28,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.core.AmqpAdmin;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
@@ -45,6 +49,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
@@ -62,6 +67,7 @@ class ReservationTicketMessagingTest {
     @Autowired ReservationPaymentService reservationPaymentService;
     @Autowired ReservationTicketConsumerAdminService consumerAdminService;
     @Autowired AmqpAdmin amqpAdmin;
+    @Autowired RabbitTemplate rabbitTemplate;
     @Autowired TransactionTemplate transactionTemplate;
     @MockitoBean TossPaymentsClient tossPaymentsClient;
     @MockitoSpyBean NotificationClient notificationClient;
@@ -101,6 +107,7 @@ class ReservationTicketMessagingTest {
         transactionTemplate.executeWithoutResult(status -> {
             em.createQuery("delete from Payment").executeUpdate();
             em.createQuery("delete from ReservationSeat").executeUpdate();
+            em.createQuery("delete from ReservationTicketNotification").executeUpdate();
             em.createQuery("delete from Reservation").executeUpdate();
             em.createQuery("delete from Screening").executeUpdate();
             em.createQuery("delete from Theater").executeUpdate();
@@ -156,12 +163,48 @@ class ReservationTicketMessagingTest {
         verify(notificationClient, timeout(10_000).times(3)).send(anyLong(), anyString());
         await(() -> consumerAdminService.status().deadLetterMessages() == 1);
         assertThat(consumerAdminService.status().readyMessages()).isZero();
+        // DLQ를 열지 않아도 어떤 예매의 알림이 왜 실패했는지 DB에 남는다
+        ReservationTicketNotification notification = notificationOf(response.id());
+        assertThat(notification.getStatus()).isEqualTo(TicketNotificationStatus.FAILED);
+        assertThat(notification.getAttempts()).isEqualTo(3);
+        assertThat(notification.getLastError()).contains("알림 API 장애");
+        assertThat(consumerAdminService.status().failedNotifications()).isEqualTo(1);
+    }
+
+    // 브로커 재배달, 즉시 발행과 릴레이가 겹친 경우를 흉내 낸다. 소비자 2개가 같은 알림을 동시에 꺼낸다.
+    @Test
+    void 같은_메시지가_다섯_번_와도_알림은_한_번만_보내고_행은_SENT로_남는다() {
+        consumerAdminService.stop();
+        Long reservationId = confirm(hold(1)).id();
+        Long notificationId = notificationOf(reservationId).getId();
+        await(() -> consumerAdminService.status().readyMessages() == 1);
+        for (int i = 0; i < 4; i++) {
+            rabbitTemplate.convertAndSend(RabbitConfig.NOTIFICATION_EXCHANGE, RabbitConfig.RESERVATION_CONFIRMED_KEY,
+                    new ReservationTicketMessage(notificationId));
+        }
+        await(() -> consumerAdminService.status().readyMessages() == 5);
+
+        consumerAdminService.start();
+
+        await(() -> consumerAdminService.status().readyMessages() == 0);
+        verify(notificationClient, after(2_000).times(1)).send(eq(ownerId), anyString());
+        ReservationTicketNotification notification = notificationOf(reservationId);
+        assertThat(notification.getStatus()).isEqualTo(TicketNotificationStatus.SENT);
+        assertThat(notification.getAttempts()).isEqualTo(1);
+        assertThat(notification.getSentAt()).isNotNull();
+        assertThat(consumerAdminService.status().deadLetterMessages()).isZero();
     }
 
     private ReservationResponse confirm(Long reservationId) {
         PaymentOrderResponse order = reservationService.createPaymentOrder(reservationId, ownerId);
         return reservationPaymentService.confirm(reservationId, ownerId,
                 new PaymentConfirmRequest("tgen_" + order.orderId(), order.orderId(), order.amount()));
+    }
+
+    private ReservationTicketNotification notificationOf(Long reservationId) {
+        return transactionTemplate.execute(s -> em.createQuery(
+                        "select n from ReservationTicketNotification n where n.reservation.id = :id",
+                        ReservationTicketNotification.class).setParameter("id", reservationId).getSingleResult());
     }
 
     private Long hold(int col) {

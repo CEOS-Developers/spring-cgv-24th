@@ -15,18 +15,20 @@ import com.ceos24.cgv.global.exception.CustomException;
 import com.ceos24.cgv.global.exception.ErrorCode;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCancelAttempt;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCancelRetryTarget;
-import com.ceos24.cgv.domain.reservation.dto.ReservationConfirmedEvent;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCreateRequest;
 import com.ceos24.cgv.domain.reservation.dto.ReservationCreateRequest.SeatRequest;
 import com.ceos24.cgv.domain.reservation.dto.ReservationDetailRow;
 import com.ceos24.cgv.domain.reservation.dto.ReservationPaymentAttempt;
 import com.ceos24.cgv.domain.reservation.dto.ReservationRecoveryTarget;
 import com.ceos24.cgv.domain.reservation.dto.ReservationResponse;
+import com.ceos24.cgv.domain.reservation.dto.ReservationTicketMessage;
 import com.ceos24.cgv.domain.reservation.entity.Reservation;
 import com.ceos24.cgv.domain.reservation.entity.ReservationSeat;
 import com.ceos24.cgv.domain.reservation.entity.ReservationStatus;
+import com.ceos24.cgv.domain.reservation.entity.ReservationTicketNotification;
 import com.ceos24.cgv.domain.reservation.repository.ReservationRepository;
 import com.ceos24.cgv.domain.reservation.repository.ReservationSeatRepository;
+import com.ceos24.cgv.domain.reservation.repository.ReservationTicketNotificationRepository;
 import com.ceos24.cgv.domain.screening.entity.Screening;
 import com.ceos24.cgv.domain.screening.repository.ScreeningRepository;
 import com.ceos24.cgv.domain.user.entity.User;
@@ -66,6 +68,7 @@ public class ReservationService {
     private final ReservationSeatRepository reservationSeatRepository;
     private final PaymentRepository paymentRepository;
     private final PaymentCancelRepository paymentCancelRepository;
+    private final ReservationTicketNotificationRepository ticketNotificationRepository;
     private final Clock clock;
     private final ApplicationEventPublisher eventPublisher;
 
@@ -139,7 +142,7 @@ public class ReservationService {
 
         payment.approve(approved.method(), approved.approvedAtIn(clock.getZone(), now));
         reservation.confirm(now);
-        eventPublisher.publishEvent(ReservationConfirmedEvent.from(reservation));
+        enqueueTicket(reservation);
         return ReservationResponse.from(reservation, now);
     }
 
@@ -197,7 +200,7 @@ public class ReservationService {
         if (reservation.isPending()) {
             if (!reservation.isScreeningStarted(now)) {
                 reservation.confirmAfterRecovery(now);
-                eventPublisher.publishEvent(ReservationConfirmedEvent.from(reservation));
+                enqueueTicket(reservation);
                 return Optional.empty();
             }
             reservation.expireAfterScreeningStarted(now);
@@ -386,6 +389,14 @@ public class ReservationService {
 
     // paymentKey 유니크 위반은 커밋 시점에 나면 500이 된다. 여기서 flush해 잡는다. 사전 조회 대신 제약을 쓰는 것은
     // 같은 키로 동시에 온 두 요청까지 한 번에 막기 위해서다. 토스를 부르기 전이라 돈은 빠지지 않았다.
+    // 알림 행을 확정과 같은 트랜잭션에 저장한다(아웃박스). 롤백되면 함께 사라지고, 커밋되면 발행이 실패해도 남아 릴레이가 보낸다.
+    // 이벤트는 커밋 뒤에 바로 보내 지연을 줄이는 용도다(ReservationTicketNotifier).
+    private void enqueueTicket(Reservation reservation) {
+        ReservationTicketNotification notification =
+                ticketNotificationRepository.save(ReservationTicketNotification.forConfirmed(reservation));
+        eventPublisher.publishEvent(new ReservationTicketMessage(notification.getId()));
+    }
+
     private void flushApprovalStart() {
         try {
             paymentRepository.flush();

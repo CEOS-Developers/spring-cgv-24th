@@ -10,6 +10,8 @@ import com.ceos24.cgv.domain.reservation.dto.ReservationResponse;
 import com.ceos24.cgv.domain.reservation.entity.AudienceType;
 import com.ceos24.cgv.domain.reservation.entity.Reservation;
 import com.ceos24.cgv.domain.reservation.entity.ReservationStatus;
+import com.ceos24.cgv.domain.reservation.entity.ReservationTicketNotification;
+import com.ceos24.cgv.domain.reservation.entity.TicketNotificationStatus;
 import com.ceos24.cgv.domain.screening.entity.Screening;
 import com.ceos24.cgv.domain.user.entity.User;
 import com.ceos24.cgv.global.client.NotificationClient;
@@ -94,6 +96,7 @@ class ReservationTicketNotifierTest {
         transactionTemplate.executeWithoutResult(status -> {
             em.createQuery("delete from Payment").executeUpdate();
             em.createQuery("delete from ReservationSeat").executeUpdate();
+            em.createQuery("delete from ReservationTicketNotification").executeUpdate();
             em.createQuery("delete from Reservation").executeUpdate();
             em.createQuery("delete from Screening").executeUpdate();
             em.createQuery("delete from Theater").executeUpdate();
@@ -141,7 +144,7 @@ class ReservationTicketNotifierTest {
     }
 
     @Test
-    void 알림이_실패해도_결제는_확정되고_실패는_예매_정보와_함께_로그로_남는다(CapturedOutput output) throws Exception {
+    void 알림이_실패해도_결제는_확정되고_실패는_알림_행과_로그에_남는다(CapturedOutput output) throws Exception {
         Long id = hold();
         PaymentOrderResponse order = reservationService.createPaymentOrder(id, ownerId);
         doThrow(new RuntimeException("알림 API 장애")).when(notificationClient).send(anyLong(), anyString());
@@ -152,8 +155,14 @@ class ReservationTicketNotifierTest {
         awaitLog(output, "[Async] 비동기 작업 실패");
         assertThat(output.getOut())
                 .contains("ReservationTicketNotifier.sendTicket")
-                .contains("reservationId=" + id)
+                .contains("notificationId=")
                 .contains("알림 API 장애");
+        ReservationTicketNotification notification = transactionTemplate.execute(s -> em.createQuery(
+                        "select n from ReservationTicketNotification n where n.reservation.id = :id",
+                        ReservationTicketNotification.class).setParameter("id", id).getSingleResult());
+        assertThat(notification.getStatus()).isEqualTo(TicketNotificationStatus.FAILED);
+        assertThat(notification.getAttempts()).isEqualTo(1);
+        assertThat(notification.getLastError()).contains("알림 API 장애");
     }
 
     private Long hold() {
