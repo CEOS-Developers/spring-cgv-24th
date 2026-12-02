@@ -40,3 +40,15 @@ management:
 cgv:
   notification:
     delivery: rabbitmq
+    consumer:
+      # false 면 컨슈머를 만들지 않아 발행만 하는 인스턴스가 된다.
+      enabled: true
+    outbox:
+      # 릴레이는 인스턴스 하나에서만 돈다고 가정한다. 인스턴스를 늘리려면 행 선점(SKIP LOCKED 등)을 먼저 추가해야 한다.
+      relay-enabled: true
+      relay-delay: 1s
+      batch-size: 50
+      # 이 횟수만큼 발행에 실패한 행은 FAILED 로 두고 ERROR 로그를 남긴다. 실패 뒤 대기는 1초에서 시작해 두 배씩 늘어 60초에서 멈춘다.
+      max-attempts: 10
+      initial-backoff: 1s
+      max-backoff: 60s

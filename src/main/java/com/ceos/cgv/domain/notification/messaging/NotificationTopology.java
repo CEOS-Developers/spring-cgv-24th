@@ -1,7 +1,6 @@
 package com.ceos.cgv.domain.notification.messaging;
 
 import com.ceos.cgv.domain.notification.config.ConditionalOnRabbitmqDelivery;
-import com.ceos.cgv.domain.notification.config.NotificationRabbitProperties;
 import org.springframework.amqp.core.Binding;
 import org.springframework.amqp.core.BindingBuilder;
 import org.springframework.amqp.core.DirectExchange;
@@ -10,7 +9,6 @@ import org.springframework.amqp.core.Queue;
 import org.springframework.amqp.core.QueueBuilder;
 import org.springframework.amqp.support.converter.JacksonJsonMessageConverter;
 import org.springframework.amqp.support.converter.MessageConverter;
-import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -23,7 +21,6 @@ import org.springframework.context.annotation.Configuration;
  */
 @Configuration
 @ConditionalOnRabbitmqDelivery
-@EnableConfigurationProperties(NotificationRabbitProperties.class)
 public class NotificationTopology {
     public static final String EXCHANGE = "cgv.notification";
     public static final String RESERVATION_CONFIRMED_ROUTING_KEY = "reservation.confirmed";
