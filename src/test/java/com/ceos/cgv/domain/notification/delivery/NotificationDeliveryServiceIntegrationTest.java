@@ -38,8 +38,8 @@ class NotificationDeliveryServiceIntegrationTest extends BrokerlessRabbitmqModeF
         service.deliver(message);
 
         try (LogEventCapture logs = LogEventCapture.of(NotificationDeliveryService.class)) {
-            assertThat(service.deliver(message)).isEqualTo(DeliveryOutcome.DUPLICATE_SKIPPED);
-            assertThat(service.deliver(message)).isEqualTo(DeliveryOutcome.DUPLICATE_SKIPPED);
+            assertThat(service.deliver(message)).isEqualTo(DeliveryOutcome.SKIPPED_DUPLICATE);
+            assertThat(service.deliver(message)).isEqualTo(DeliveryOutcome.SKIPPED_DUPLICATE);
 
             assertThat(logs.eventsNamed("notification_duplicate_skipped")).hasSize(2);
             assertThat(keyValue(logs.eventsNamed("notification_duplicate_skipped").getFirst(), "eventId"))
@@ -59,7 +59,7 @@ class NotificationDeliveryServiceIntegrationTest extends BrokerlessRabbitmqModeF
             return invocation.callRealMethod();
         }).when(sender).send(any());
 
-        assertThat(service.deliver(message)).isEqualTo(DeliveryOutcome.DUPLICATE_SKIPPED);
+        assertThat(service.deliver(message)).isEqualTo(DeliveryOutcome.SENT_HISTORY_CONFLICT);
 
         assertThat(rowsFor(message)).isEqualTo(1);
     }
