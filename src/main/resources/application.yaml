@@ -15,6 +15,22 @@ spring:
         format_sql: true
   application:
     name: spring-cgv-24th
+  rabbitmq:
+    connection-timeout: 3s
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+    listener:
+      simple:
+        acknowledge-mode: auto
+        prefetch: 5
+        default-requeue-rejected: false
+        retry:
+          enabled: true
+          max-retries: 2
+          initial-interval: 250ms
+          multiplier: 2
 
 jwt:
   secret: ${JWT_SECRET}
@@ -35,6 +51,9 @@ logging:
 
 
 management:
+  health:
+    rabbit:
+      enabled: false
   server:
     port: 8081
   endpoints:

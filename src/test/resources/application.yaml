@@ -16,6 +16,9 @@ jwt:
   refresh-token-expiration: 7d
 payment:
   expiration-enabled: false
+cgv:
+  notification:
+    enabled: false
 toss:
   secret-key: test_sk_automated_tests
 logging:

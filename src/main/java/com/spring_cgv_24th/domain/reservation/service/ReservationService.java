@@ -7,6 +7,7 @@ import com.spring_cgv_24th.domain.reservation.dto.ReservationResDTO;
 import com.spring_cgv_24th.domain.reservation.entity.Reservation;
 import com.spring_cgv_24th.domain.reservation.entity.ReservationSeat;
 import com.spring_cgv_24th.domain.reservation.enums.ReservationStatus;
+import com.spring_cgv_24th.domain.reservation.event.ReservationCreatedEvent;
 import com.spring_cgv_24th.domain.reservation.repository.ReservationRepository;
 import com.spring_cgv_24th.domain.reservation.repository.ReservationSeatRepository;
 import com.spring_cgv_24th.domain.screening.entity.Screening;
@@ -25,6 +26,7 @@ import java.util.Map;
 import java.util.Objects;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
@@ -44,6 +46,7 @@ public class ReservationService {
     private final ReservationSeatRepository reservationSeatRepository;
     private final Clock clock;
     private final PlatformTransactionManager transactionManager;
+    private final ApplicationEventPublisher events;
 
     @Transactional
     public ReservationResDTO createReservation(Long memberId, ReservationReqDTO.CreateReservationDTO request) {
@@ -77,6 +80,8 @@ public class ReservationService {
                         .build())
                 .toList());
 
+        events.publishEvent(new ReservationCreatedEvent(reservation.getId()));
+
         return ReservationResDTO.from(reservation, seats);
     }
 
@@ -105,17 +110,16 @@ public class ReservationService {
                 ReservationStatus.PENDING_PAYMENT, ReservationStatus.PAYMENT_FAILED, now));
         for (Long reservationId : reservationIds) {
             try {
-                transaction.executeWithoutResult(status -> {
-                    Reservation reservation = reservationRepository.findByIdForUpdate(reservationId).orElse(null);
-                    if (reservation != null && reservation.releaseSeats(now)) {
-                        screeningSeatRepository.findAllByReservationIdForUpdate(reservationId)
-                                .forEach(ScreeningSeat::release);
-                    }
-                });
+                transaction.executeWithoutResult(status -> releaseSeats(reservationId, now));
             } catch (RuntimeException error) {
                 log.warn("미결제 예매 좌석 해제 실패: reservationId={}", reservationId, error);
             }
         }
+    }
+
+    @Transactional
+    public boolean releaseUnpaidSeats(Long reservationId) {
+        return releaseSeats(reservationId, LocalDateTime.now(clock));
     }
 
     @Transactional
@@ -146,6 +150,15 @@ public class ReservationService {
                 .filter(seat -> quantities.containsKey(seat.getScreeningSeat().getId()) && !seat.isCancelled()).toList();
         if (seats.size() != quantities.size()) throw new CustomException(ErrorCode.PAYMENT_CANCEL_INVALID);
         return seats.stream().mapToLong(ReservationSeat::getPrice).sum();
+    }
+
+    private boolean releaseSeats(Long reservationId, LocalDateTime now) {
+        Reservation reservation = reservationRepository.findByIdForUpdate(reservationId).orElse(null);
+        if (reservation == null || !reservation.releaseSeats(now)) {
+            return false;
+        }
+        screeningSeatRepository.findAllByReservationIdForUpdate(reservationId).forEach(ScreeningSeat::release);
+        return true;
     }
 
     private void validateSeatIds(List<Long> seatIds) {

@@ -43,6 +43,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.PlatformTransactionManager;
 
 @ExtendWith(MockitoExtension.class)
@@ -58,6 +59,7 @@ class ReservationServiceTest {
     @Mock private ReservationRepository reservationRepository;
     @Mock private ReservationSeatRepository reservationSeatRepository;
     @Mock private PlatformTransactionManager transactionManager;
+    @Mock private ApplicationEventPublisher events;
     private ReservationService reservationService;
 
     @BeforeEach
@@ -65,7 +67,7 @@ class ReservationServiceTest {
         Clock clock = Clock.fixed(NOW.atZone(ZONE).toInstant(), ZONE);
         reservationService = new ReservationService(
                 memberRepository, screeningRepository, screeningSeatRepository,
-                reservationRepository, reservationSeatRepository, clock, transactionManager);
+                reservationRepository, reservationSeatRepository, clock, transactionManager, events);
     }
 
     @Test
@@ -152,7 +154,7 @@ class ReservationServiceTest {
         when(advancingClock.getZone()).thenReturn(ZONE);
         ReservationService service = new ReservationService(
                 memberRepository, screeningRepository, screeningSeatRepository,
-                reservationRepository, reservationSeatRepository, advancingClock, transactionManager);
+                reservationRepository, reservationSeatRepository, advancingClock, transactionManager, events);
         Screening screening = screening(NOW);
         ScreeningSeat seat = seat(screening);
         when(screeningRepository.findById(1L)).thenReturn(Optional.of(screening));
@@ -282,7 +284,7 @@ class ReservationServiceTest {
         when(advancingClock.getZone()).thenReturn(ZONE);
         ReservationService service = new ReservationService(
                 memberRepository, screeningRepository, screeningSeatRepository,
-                reservationRepository, reservationSeatRepository, advancingClock, transactionManager);
+                reservationRepository, reservationSeatRepository, advancingClock, transactionManager, events);
         Screening screening = screening(NOW);
         Reservation reservation = Reservation.builder().member(owner()).screening(screening)
                 .totalPrice(14_000).reservedAt(NOW).build();

@@ -1,5 +1,6 @@
 package com.spring_cgv_24th.domain.payment.service;
 
+import com.spring_cgv_24th.domain.notification.event.NotificationEvent;
 import com.spring_cgv_24th.domain.payment.dto.PaymentCancelReqDTO;
 import com.spring_cgv_24th.domain.payment.dto.PaymentPartialCancelReqDTO;
 import com.spring_cgv_24th.domain.payment.dto.PaymentReqDTO;
@@ -32,6 +33,7 @@ import java.util.function.BiConsumer;
 import lombok.extern.slf4j.Slf4j;
 import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
@@ -55,6 +57,7 @@ public class PaymentService {
     private final StoreService storeService;
     private final ReservationService reservationService;
     private final Clock clock;
+    private final ApplicationEventPublisher events;
     private final TransactionTemplate transaction;
     private final PageRequest recoveryPage;
     private long lastAttemptedPaymentId;
@@ -63,7 +66,7 @@ public class PaymentService {
     public PaymentService(StoreOrderRepository orderRepository, StoreOrderItemRepository itemRepository,
                           ReservationRepository reservationRepository, PaymentRepository paymentRepository,
                           PaymentGateway gateway, StoreService storeService, ReservationService reservationService,
-                          Clock clock, PlatformTransactionManager transactionManager,
+                          Clock clock, ApplicationEventPublisher events, PlatformTransactionManager transactionManager,
                           @Value("${payment.recovery-batch-size:5}") int recoveryBatchSize) {
         this.orderRepository = orderRepository;
         this.itemRepository = itemRepository;
@@ -73,6 +76,7 @@ public class PaymentService {
         this.storeService = storeService;
         this.reservationService = reservationService;
         this.clock = clock;
+        this.events = events;
         this.transaction = new TransactionTemplate(transactionManager);
         this.recoveryPage = PageRequest.ofSize(recoveryBatchSize);
     }
@@ -371,6 +375,10 @@ public class PaymentService {
             case "DONE" -> {
                 payment.complete(response.method(), response.approvedAt().toInstant(), response.balanceAmount());
                 target.completePayment();
+                if (target instanceof StoreOrder order) {
+                    events.publishEvent(new NotificationEvent(
+                            NotificationEvent.Type.STORE_PAYMENT_COMPLETED, order.getMember().getId(), order.getId()));
+                }
             }
             case "ABORTED", "EXPIRED" -> failApproval(target, payment);
             default -> payment.markUnknown();

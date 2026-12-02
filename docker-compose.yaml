@@ -20,17 +20,42 @@ services:
       retries: 20
       start_period: 20s
 
+  rabbitmq:
+    image: rabbitmq:4.2-management
+    environment:
+      RABBITMQ_DEFAULT_USER: cgv_app
+      RABBITMQ_DEFAULT_PASS: "${COMPOSE_RABBITMQ_PASSWORD:-cgv_local_rabbitmq}"
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
   app:
     build: .
     depends_on:
       db:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
     ports:
       - "127.0.0.1:8080:8080"
     environment:
+      TZ: Asia/Seoul
+      CGV_NOTIFICATION_MODE: "${CGV_NOTIFICATION_MODE:-rabbitmq}"
+      CGV_RESERVATION_EXPIRATION_MESSAGING_ENABLED: "true"
       SPRING_DATASOURCE_URL: "jdbc:mysql://db:3306/spring-cgv-24th?allowPublicKeyRetrieval=true&useSSL=false&characterEncoding=UTF-8&connectionTimeZone=%2B09:00&forceConnectionTimeZoneToSession=true"
       SPRING_DATASOURCE_USERNAME: cgv_app
       SPRING_DATASOURCE_PASSWORD: "${COMPOSE_MYSQL_PASSWORD:?Set COMPOSE_MYSQL_PASSWORD}"
+      SPRING_RABBITMQ_HOST: rabbitmq
+      SPRING_RABBITMQ_USERNAME: cgv_app
+      SPRING_RABBITMQ_PASSWORD: "${COMPOSE_RABBITMQ_PASSWORD:-cgv_local_rabbitmq}"
+      MANAGEMENT_HEALTH_RABBIT_ENABLED: "true"
       JWT_SECRET: "${JWT_SECRET}"
       JWT_ISSUE: "${JWT_ISSUE}"
       JWT_AUDIENCE: "${JWT_AUDIENCE}"
@@ -58,5 +83,6 @@ services:
 
 volumes:
   mysql-data:
+  rabbitmq-data:
   grafana-data:
   prometheus-data:

@@ -8,6 +8,7 @@ import com.spring_cgv_24th.global.exception.CustomException;
 import com.spring_cgv_24th.global.exception.ErrorCode;
 import jakarta.persistence.*;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.UUID;
 import lombok.AccessLevel;
@@ -23,6 +24,8 @@ import org.hibernate.type.SqlTypes;
 @Table(name = "reservation", indexes = @Index(name = "idx_reservation_expiration", columnList = "status, expires_at"))
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class Reservation implements PaymentTarget {
+
+    public static final Duration PAYMENT_TIMEOUT = Duration.ofMinutes(10);
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -70,7 +73,7 @@ public class Reservation implements PaymentTarget {
         this.totalPrice = totalPrice;
         this.reservedAt = reservedAt;
         this.status = ReservationStatus.PENDING_PAYMENT;
-        this.expiresAt = reservedAt.plusMinutes(10);
+        this.expiresAt = reservedAt.plus(PAYMENT_TIMEOUT);
         this.paymentOrderId = UUID.randomUUID().toString();
     }
 
