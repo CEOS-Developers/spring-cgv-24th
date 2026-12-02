@@ -1,4 +1,5 @@
-# RabbitMQ 전달 방식 프로필: SPRING_PROFILES_ACTIVE=rabbitmq (로컬은 compose.rabbitmq.yml 로 브로커를 띄운다).
+# RabbitMQ 전달 방식 프로필: SPRING_PROFILES_ACTIVE=payment-demo,rabbitmq (로컬은 compose.rabbitmq.yml 로 브로커를 띄운다).
+# 이 파일에는 데이터소스와 JWT 시크릿이 없다. 둘을 주는 프로필(예: payment-demo)과 함께 켜야 한다.
 # 접속 정보는 환경변수로만 받는다. 비밀번호는 기본값이 없어 설정하지 않으면 기동에서 실패한다.
 spring:
   rabbitmq:
@@ -6,6 +7,8 @@ spring:
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_USERNAME:cgv}
     password: ${RABBITMQ_PASSWORD}
+    # 브로커가 응답하지 않을 때 연결 생성이 멈추는 시간. 기본값(RabbitMQ 클라이언트 60초) 동안 릴레이 스레드가 붙잡히지 않게 줄인다.
+    connection-timeout: 3s
     # 브로커가 메시지마다 받았다/못 받았다를 회신한다. 발행자는 이 회신을 기다려 성공을 판단한다.
     publisher-confirm-type: correlated
     # 맞는 큐가 없어 라우팅에 실패한 메시지를 돌려받는다. confirm 만으로는 이 경우도 ack 로 보인다.
@@ -30,6 +33,13 @@ spring:
           initial-interval: 1s
           multiplier: 2
           max-interval: 10s
+
+  task:
+    scheduling:
+      # 기본 스케줄러는 스레드가 하나라 릴레이가 브로커를 기다리는 동안 좌석 홀드와 매점 만료 정리 스케줄러가 밀린다.
+      # 릴레이는 fixedDelay 라 자기 자신과 겹치지 않으므로 둘째 스레드를 다른 스케줄 작업이 쓴다.
+      pool:
+        size: 2
 
 management:
   health:
