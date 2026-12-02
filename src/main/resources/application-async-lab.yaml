@@ -12,5 +12,5 @@ logging:
 
 cgv:
   notification:
-    async: false
+    async: true
     messaging: false
