@@ -37,6 +37,11 @@ public abstract class RabbitmqBrokerFixture extends DatabaseIntegrationTest {
         amqpAdmin.purgeQueue(NotificationTopology.DEAD_LETTER_QUEUE);
     }
 
+    /** 커밋된 처리 이력 행 수. 컨슈머가 이력을 저장하고 나서야 ack 하므로 이 수가 처리가 끝났다는 증거다. */
+    protected int historyRows() {
+        return jdbc.queryForObject("SELECT count(*) FROM notification_delivery", Integer.class);
+    }
+
     protected long readyMessages(String queue) {
         return amqpAdmin.getQueueInfo(queue).getMessageCount();
     }

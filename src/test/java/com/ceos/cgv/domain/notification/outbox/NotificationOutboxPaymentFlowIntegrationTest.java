@@ -1,5 +1,6 @@
 package com.ceos.cgv.domain.notification.outbox;
 
+import com.ceos.cgv.domain.notification.support.BrokerlessRabbitmqSettings;
 import com.ceos.cgv.domain.payment.dto.response.PaymentOperationResponse;
 import com.ceos.cgv.domain.payment.dto.response.PaymentOrderResponse;
 import com.ceos.cgv.domain.payment.enums.PaymentOperationStatus;
@@ -25,6 +26,7 @@ import static org.mockito.Mockito.when;
         "cgv.notification.outbox.relay-enabled=false",
         "cgv.notification.simulated-delay=0ms"
 })
+@BrokerlessRabbitmqSettings
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD)
 class NotificationOutboxPaymentFlowIntegrationTest extends PaymentIntegrationFixture {
     @Test

@@ -2,6 +2,8 @@ package com.ceos.cgv.domain.notification.outbox.relay;
 
 import com.ceos.cgv.domain.notification.config.ConditionalOnRabbitmqDelivery;
 import com.ceos.cgv.domain.notification.config.NotificationOutboxProperties;
+import com.ceos.cgv.domain.notification.messaging.NotificationPublishException;
+import com.ceos.cgv.domain.notification.messaging.NotificationPublishFailure;
 import com.ceos.cgv.domain.notification.messaging.ReservationNotificationMessage;
 import com.ceos.cgv.domain.notification.messaging.ReservationNotificationPublisher;
 import com.ceos.cgv.domain.notification.outbox.NotificationOutbox;
@@ -14,6 +16,7 @@ import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 
 /**
@@ -25,6 +28,10 @@ import java.util.List;
  *
  * 브로커를 기다리는 동안 DB 트랜잭션을 열지 않는다. 발행이 끝난 뒤 행마다 짧은 트랜잭션으로 결과를 기록한다.
  * 발행은 성공했는데 기록 전에 서버가 멈추면 행이 PENDING 으로 남아 같은 이벤트가 한 번 더 발행된다(at-least-once).
+ *
+ * 한 주기의 처리 시간에는 상한(relayMaxDuration)이 있다. 행마다 연결과 confirm 을 기다리므로 발행이 느리지만 성공하는 동안에는
+ * break 가 걸리지 않아 한 주기가 길어지고, 같은 스케줄러를 쓰는 좌석 홀드와 매점 만료 정리가 밀린다. 상한은 행과 행 사이에서
+ * 확인하므로 마지막 행 하나의 발행 시간(connection-timeout 과 confirmTimeout)만큼은 넘을 수 있다. 남은 행은 다음 주기에 이어서 나간다.
  */
 @Slf4j
 @Component
@@ -40,12 +47,25 @@ public class NotificationOutboxRelay {
 
     /** 발행 시각이 된 PENDING 행을 id 순서로 발행하고 이번에 발행에 성공한 개수를 돌려준다. */
     public int relayPending() {
+        Instant startedAt = clock.instant();
+        Instant deadline = startedAt.plus(properties.relayMaxDuration());
         List<NotificationOutbox> due = repository.findByStatusAndNextAttemptAtLessThanEqualOrderByIdAsc(
-                NotificationOutboxStatus.PENDING, clock.instant(), PageRequest.of(0, properties.batchSize()));
+                NotificationOutboxStatus.PENDING, startedAt, PageRequest.of(0, properties.batchSize()));
         int published = 0;
-        for (NotificationOutbox row : due) {
+        for (int index = 0; index < due.size(); index++) {
+            // 첫 행은 항상 처리한다. 조회가 오래 걸려도 한 주기에 한 행은 나가야 뒤처진 행이 영영 밀리지 않는다.
+            if (index > 0 && !clock.instant().isBefore(deadline)) {
+                log.atWarn()
+                        .addKeyValue("event", "notification_outbox_relay_budget_exceeded")
+                        .addKeyValue("published", published)
+                        .addKeyValue("remaining", due.size() - index)
+                        .addKeyValue("relayMaxDuration", properties.relayMaxDuration())
+                        .log("Notification outbox relay stopped early because the time budget for one cycle was used up");
+                break;
+            }
+            NotificationOutbox row = due.get(index);
             try {
-                publisher.publish(mapper.readValue(row.getPayload(), ReservationNotificationMessage.class));
+                publisher.publish(read(row));
             } catch (RuntimeException exception) {
                 recorder.recordFailure(row.getId(), exception);
                 // 브로커가 내려가 있을 가능성이 크므로 이번 주기의 나머지는 건드리지 않는다. 뒤의 행들이 한꺼번에 시도 횟수를 쓰지 않는다.
@@ -65,5 +85,15 @@ public class NotificationOutboxRelay {
             published++;
         }
         return published;
+    }
+
+    /** 저장된 payload 는 몇 번을 읽어도 같은 결과이므로 읽지 못하면 영구 실패로 다룬다. */
+    private ReservationNotificationMessage read(NotificationOutbox row) {
+        try {
+            return mapper.readValue(row.getPayload(), ReservationNotificationMessage.class);
+        } catch (RuntimeException exception) {
+            throw new NotificationPublishException("Outbox payload could not be read: eventId=" + row.getEventId(),
+                    exception, NotificationPublishFailure.PERMANENT);
+        }
     }
 }
