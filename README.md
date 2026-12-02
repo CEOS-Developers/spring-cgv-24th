@@ -2595,3 +2595,361 @@ CGV의 회원 로그인처럼 이메일로 계정 한 건을 조회한다면 `UN
 재고 추가, 주문 생성으로 인한 차감, 취소·만료·환불로 인한 재고 복원이 **DB에 커밋된 뒤** 해당 극장의 캐시를 비운다. 커밋 전에 캐시를 비우면 그 사이에 들어온 조회가 변경 전 재고를 읽어 다시 캐싱할 수 있기 때문이다.
 
 캐시가 적중해도 만료 주문 확인은 수행한다. 따라서 캐싱으로 줄어드는 쿼리는 재고·메뉴 목록 조회이며, 만료 주문 확인 쿼리는 계속 실행된다.
+
+---------------------
+# 17. 비동기 처리
+[8주차 정리]()
+
+---
+## 17-1. 비동기처리에 대하여
+
+### 동기 / 비동기 & 블로킹 / 논블로킹
+
+- **동기(Synchronous)** : 호출한 측이 작업의 완료 여부와 결과를 직접 확인하는 방식
+- **비동기(Asynchronous)** : 작업을 요청한 후 완료 여부와 결과를 콜백 등의 방식으로 전달받을 수 있는 방식
+- **블로킹(Blocking)** : 호출한 작업이 반환될 때까지 현재 스레드가 대기하는 방식
+- **논블로킹(Non-blocking)** : 작업의 완료 여부와 관계없이 제어권을 반환받아 다른 작업을 수행할 수 있는 방식
+
+동기/비동기는 작업 결과를 다루는 방식에 관한 개념이고, 블로킹/논블로킹은 호출한 실행 주체가 기다리는 방식에 관한 개념이다.
+
+| 조합 | 특징 | 예시 |
+| --- | --- | --- |
+| 동기 + 블로킹 | 결과가 반환될 때까지 대기 | 일반적인 JDBC 조회 |
+| 동기 + 논블로킹 | 다른 작업을 수행하며 완료 여부를 직접 확인 | 논블로킹 I/O의 반복 조회 |
+| 비동기 + 블로킹 | 비동기로 작업을 요청하지만 결과를 기다림 | CompletableFuture.join() |
+| 비동기 + 논블로킹 | 다른 작업을 수행하다가 완료 결과를 전달받음 | CompletableFuture.thenAccept() |
+
+### Spring의 @Async 동작 원리
+
+Spring은 AOP Proxy를 통해 `@Async`가 적용된 메서드의 호출을 가로채고, 해당 작업을 `TaskExecutor`에 제출한다. 호출한 스레드는 작업의 완료를 기다리지 않고 다음 작업을 수행할 수 있다.
+
+```text
+호출 스레드 → Spring AOP Proxy → TaskExecutor
+                                      ↓
+                              별도의 작업 스레드
+                                      ↓
+                               비동기 메서드 실행
+```
+
+단, `@Async`는 호출 스레드와 작업 스레드를 분리하는 것이지 내부에서 수행되는 모든 작업을 논블로킹 I/O로 변경하는 것은 아니다.
+
+**Self-Invocation 문제**
+
+동일한 클래스 내부에서 `@Async` 메서드를 직접 호출하면 Proxy를 거치지 않아 비동기 처리가 적용되지 않는다.
+
+이를 해결하기 위해 다음과 같은 방법을 사용할 수 있다.
+
+- 비동기 메서드를 별도의 Bean으로 분리
+- 자기 자신의 Proxy 객체를 주입받아 호출
+- AspectJ 방식의 AOP 적용
+
+이번 CGV 프로젝트에서는 책임 분리와 유지보수를 고려하여 별도의 Bean으로 분리하는 방식을 선택하였다.
+
+### 스레드 풀의 주요 설정
+
+| 설정 | 설명 |
+| --- | --- |
+| CorePoolSize | 기본 작업 스레드 수 |
+| MaxPoolSize | 생성할 수 있는 최대 스레드 수 |
+| QueueCapacity | 실행을 기다리는 작업의 최대 개수 |
+| KeepAliveSeconds | 기본 스레드 수를 초과한 유휴 스레드의 유지 시간 |
+| RejectedExecutionHandler | 작업 수용 한계 초과 시 처리 방식 |
+
+작업은 기본 스레드 → 대기 Queue → 추가 스레드 순으로 할당되며, 최대 수용량을 초과하면 거절 정책에 따라 처리된다.
+
+**스레드 수를 늘릴 때 고려할 점**
+
+- CPU Bound 작업과 I/O Bound 작업의 특성
+- 스레드 증가에 따른 Context Switching 비용 및 메모리 사용량
+- DB 커넥션 풀과 외부 API의 처리 한계
+- Queue에 작업이 쌓이면서 발생하는 대기 시간
+- CPU 사용량, 처리량, 응답 시간 등의 모니터링
+
+스레드 풀을 설정하는 목적은 최대한 많은 스레드를 생성하는 것이 아니라, **한정된 서버 자원으로 최대한 효율적으로 작업을 처리하는 것**이다.
+
+---
+
+## 17-2. CGV 서비스에 비동기 처리 적용하기
+
+### 비동기 적용 기능 및 선택 이유
+
+영화 예매 및 상점 물품 구매에 대한 **결제 완료 알림 생성 기능**에 비동기 처리를 적용하였다.
+
+| 작업 | 처리 방식 |
+| --- | --- |
+| 결제 승인 및 결제 상태 변경 | 응답 전 완료 |
+| 예매 확정 및 재고 처리 | 응답 전 완료 |
+| 결제 완료 알림 생성 | 별도의 비동기 처리 |
+
+결제 승인 및 예매 확정은 데이터 정합성과 결제 성공 여부에 직접적인 영향을 주지만, 결제 완료 알림은 사용자가 반드시 완료까지 기다릴 필요가 없는 작업이라고 판단하였다.
+
+실제 외부 알림 서비스를 연동하는 대신 `Thread.sleep(3000)`을 사용하여 3초의 지연 상황을 재현하고, 알림 내용을 DB에 저장하도록 구현하였다.
+
+### 비동기 처리 구현
+
+기존 서비스에 영향을 줄이지 않도록 실습용 프로파일(`async-lab`)과 데이터베이스(`cgv_async_lab`)를 구성하였다.
+
+#### 스레드 풀 설정
+
+```java
+executor.setCorePoolSize(2);
+executor.setMaxPoolSize(4);
+executor.setQueueCapacity(10);
+executor.setKeepAliveSeconds(60);
+executor.setThreadNamePrefix("notification-");
+
+executor.setRejectedExecutionHandler(
+        new ThreadPoolExecutor.AbortPolicy()
+);
+```
+
+실습 환경인 만큼 작은 크기의 스레드 풀을 구성하고, 작업이 무제한으로 쌓이는 것을 방지하기 위해 Queue의 크기를 제한하였다.
+
+#### 결제 완료 이벤트 발행 및 트랜잭션 분리
+
+```java
+payment.complete(approvedAt, remote.method());
+target.completePayment();
+
+eventPublisher.publishEvent(
+        new PaymentCompletedEvent(payment.getId())
+);
+```
+
+기존 결제 서비스에서 알림 서비스를 직접 호출하지 않고 이벤트를 발행하여 결제 로직과 알림 로직의 결합도를 낮추었다.
+
+```java
+@TransactionalEventListener(
+        phase = TransactionPhase.AFTER_COMMIT
+)
+```
+
+`AFTER_COMMIT`을 사용하여 결제 트랜잭션이 정상적으로 커밋된 이후에만 알림을 처리하도록 하였다. 결제 트랜잭션이 롤백된 경우 잘못된 결제 완료 알림이 생성되는 것을 방지할 수 있다.
+
+#### @Async 적용 및 예외 처리
+
+```java
+@Async("notificationExecutor")
+public void createNotification(Long paymentId) {
+    try {
+        notificationService.createNotification(paymentId);
+    } catch (Exception e) {
+        log.error("[비동기 알림 실패] paymentId={}",
+                paymentId, e);
+    }
+}
+```
+
+`AsyncNotificationService`를 별도의 Bean으로 분리하여 Self-Invocation 문제를 방지하고, 직접 설정한 알림 전용 스레드 풀을 사용하도록 하였다.
+
+비동기 작업에서 발생하는 예외와 스레드 풀의 작업 제출 실패는 별도로 처리하여 로그에 기록하도록 하였다.
+
+또한 알림 저장에는 `@Transactional(propagation = Propagation.REQUIRES_NEW)`를 적용하여 기존 결제 트랜잭션과 분리하였다.
+
+### 동기 및 비동기 처리 비교
+
+```text
+[동기 처리]
+
+결제 승인 → Commit → 알림 처리(3초) → DB 저장 → API 응답
+
+[비동기 처리]
+
+결제 승인 → Commit → 비동기 작업 제출 → API 응답
+                           ↓
+                    알림 처리(3초) → DB 저장
+```
+
+`application-async-lab.yaml`의 설정값을 변경하여 동기 및 비동기 처리를 비교할 수 있도록 구성하였다.
+
+비동기 처리를 적용한다고 해서 작업 자체의 실행 시간이 줄어드는 것은 아니다. **사용자가 알림 작업의 완료까지 기다리지 않아도 된다는 점**에서 응답 시간을 개선할 수 있다.
+
+### 트러블슈팅
+
+처음에는 `JdbcTemplate`으로 알림 데이터를 저장하도록 구현하였으나 실습용 DB에 알림 테이블이 존재하지 않아 저장에 실패하였다.
+
+기존 프로젝트와의 일관성을 고려하여 `PaymentNotification` Entity와 Repository를 추가하고 JPA 기반의 저장 방식으로 변경하였다.
+
+이 과정에서 `ddl-auto: validate`를 `update`로 변경하였는데, 기존 테이블에 대한 스키마 변경도 시도하면서 다음 오류가 발생하였다.
+
+```text
+ALTER command denied to user 'cgv_app'@'localhost'
+```
+
+이를 통해 `ddl-auto: update`는 새로 추가한 Entity뿐만 아니라 전체 Entity의 스키마를 비교하여 변경을 시도한다는 점을 알게 되었다.
+
+운영 환경에서는 애플리케이션 계정에 불필요한 DDL 권한을 부여하기보다 DB 마이그레이션을 별도로 관리하는 것이 안전할 것 같다.
+
+### @Async의 한계점
+
+- 작업 Queue가 JVM 메모리에 존재하므로 서버 종료 시 작업이 유실될 수 있다.
+- 스레드 풀과 Queue의 수용량을 초과하면 작업이 거절된다.
+- 실패한 작업을 로그로만 남기므로 자동 복구가 어렵다.
+- 다른 애플리케이션에서 작업을 처리하기 위해서는 추가적인 통신 구조가 필요하다.
+
+이를 개선하기 위해 애플리케이션 외부에서 메시지를 관리하는 메시징 시스템을 적용하고자 하였다.
+
+---
+
+## 17-3. 메시징 시스템 적용하기
+
+### 메시징 기술 비교 및 선택 이유
+
+| 비교 항목 | Redis Streams | RabbitMQ | Kafka |
+| --- | --- | --- | --- |
+| 메시지 관리 | Stream | Queue | Topic / Partition |
+| 소비 완료 관리 | XACK | ACK | Offset Commit |
+| 주요 활용 | 실시간 이벤트 및 작업 처리 | 작업 분배 및 알림 | 대규모 이벤트 스트리밍 |
+| 구성 복잡도 | 비교적 낮음 | 비교적 낮음 | 상대적으로 높음 |
+
+현재 CGV에서는 대규모 이벤트 데이터를 분석하기보다 결제 완료 알림과 같은 개별 작업을 전달하고 처리하는 것이 중요하다고 판단하였다.
+
+따라서 작업 Queue를 간단하게 구성할 수 있고, ACK를 통해 메시지 처리 완료 여부를 관리할 수 있는 **RabbitMQ**를 선택하였다.
+
+### RabbitMQ 적용
+
+Spring AMQP 의존성을 추가하고, 기존 서비스와 분리된 Docker Compose 환경에서 RabbitMQ를 실행하였다.
+
+```groovy
+implementation 'org.springframework.boot:spring-boot-starter-amqp'
+```
+
+```bash
+docker compose -f compose.rabbitmq.yaml up -d
+```
+
+#### Queue 설정
+
+```java
+public static final String QUEUE = "cgv.payment.notification";
+
+@Bean
+public Queue notificationQueue() {
+    return QueueBuilder.durable(QUEUE).build();
+}
+```
+
+RabbitMQ 재시작 시에도 Queue의 정의를 유지하도록 `durable`을 설정하고, 메시지에도 `PERSISTENT` 속성을 적용하였다.
+
+#### Producer - 메시지 발행
+
+```java
+@TransactionalEventListener(
+        phase = TransactionPhase.AFTER_COMMIT
+)
+public void publish(PaymentCompletedEvent event) {
+    rabbitTemplate.convertAndSend(
+            "",
+            RabbitMqConfig.QUEUE,
+            event.paymentId().toString(),
+            message -> {
+                message.getMessageProperties()
+                        .setDeliveryMode(MessageDeliveryMode.PERSISTENT);
+                return message;
+            }
+    );
+}
+```
+
+결제 트랜잭션이 커밋된 이후 결제 ID를 메시지로 발행한다.
+
+별도의 Exchange를 생성하지 않고 Default Exchange를 사용하였으며, Queue 이름을 Routing Key로 지정하였다.
+
+#### Consumer - 메시지 소비
+
+```java
+@RabbitListener(queues = RabbitMqConfig.QUEUE)
+public void consume(String message) {
+
+    Long paymentId = Long.valueOf(message);
+
+    notificationService.createNotification(paymentId);
+}
+```
+
+Consumer에서는 미션 2에서 작성한 알림 생성 서비스를 재사용하였다.
+
+`@RabbitListener` 자체가 별도의 리스너 스레드에서 동작하기 때문에 추가로 `@Async`를 적용하지 않았다. 실제 알림 작업이 완료되기 전에 ACK가 처리되는 것을 방지하기 위해서이기도 하다.
+
+### 메시지 처리 흐름
+
+```text
+결제 승인 및 DB Commit
+           ↓
+NotificationProducer
+           ↓
+    Default Exchange
+           ↓
+    RabbitMQ Queue
+           ↓
+NotificationConsumer
+           ↓
+    NotificationService
+           ↓
+      알림 DB 저장
+           ↓
+          ACK
+```
+
+Producer와 Consumer 사이에 RabbitMQ를 두어 작업의 발행과 실행을 분리하였다.
+
+또한 `@ConditionalOnProperty`를 활용하여 기존 `@Async` 방식과 RabbitMQ 방식이 동시에 실행되지 않도록 구성하였다.
+
+### Consumer 중지 및 재실행 테스트
+
+Consumer의 실행 여부를 변경하여 메시지가 Queue에 적재되고, 이후 다시 처리되는 과정을 확인하고자 하였다.
+
+#### Consumer 중지
+
+```yaml
+spring:
+  rabbitmq:
+    listener:
+      simple:
+        auto-startup: false
+```
+
+Consumer가 실행되지 않는 상태에서 새로운 결제를 승인하여 메시지를 발행한다.
+
+<!-- Consumer 중지 상태의 RabbitMQ Queue 화면 첨부 -->
+
+#### Consumer 재실행
+
+```yaml
+spring:
+  rabbitmq:
+    listener:
+      simple:
+        auto-startup: true
+```
+
+RabbitMQ는 유지하고 Spring Boot 애플리케이션만 재시작하여 기존에 대기 중이던 메시지를 소비하도록 한다.
+
+<!-- Consumer 재실행 로그 및 RabbitMQ Queue 화면 첨부 -->
+
+| 항목 | Consumer 중지 시 예상 | 메시지 처리 완료 후 예상 |
+| --- | --- | --- |
+| Ready | 발행한 메시지 수 | 0 |
+| Unacked | 0 | 0 |
+| Consumers | 0 | 1 |
+| 알림 DB 저장 | 대기 | 완료 |
+
+- Ready : Consumer에게 전달되기를 기다리는 메시지
+- Unacked : Consumer에게 전달되었지만 ACK를 받지 못한 메시지
+
+
+### @Async와 RabbitMQ 비교
+
+| 비교 항목 | @Async | RabbitMQ |
+| --- | --- | --- |
+| 작업 보관 위치 | JVM 메모리 | 외부 메시지 브로커 |
+| 애플리케이션 종료 시 대기 작업 | 유실 가능 | 브로커에 적재된 메시지 유지 가능 |
+| 작업 완료 확인 | 직접 구현 | ACK 활용 |
+| 별도의 Consumer 서버 구성 | 추가 구현 필요 | 가능 |
+| 인프라 관리 비용 | 낮음 | 상대적으로 높음 |
+
+단순히 응답 시간을 줄이는 것이 목적이라면 `@Async`만으로도 충분할 수 있지만, 작업을 보관하고 이후 다시 처리해야 하는 경우에는 메시징 시스템을 활용하는 것이 더 적합하다고 생각하였다.
+
+다만 RabbitMQ를 사용하더라도 메시지 중복 전달, Consumer의 작업 실패, DB 커밋 직후 메시지 발행 실패 등의 문제가 발생할 수 있다.
+
+따라서 안정적인 비동기 처리를 위해서는 멱등성, 실패 복구 및 데이터 정합성까지 함께 고려해야 한다.
