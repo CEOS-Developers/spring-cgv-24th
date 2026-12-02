@@ -3422,3 +3422,57 @@ A안은 바로 처리한다. 원래 요청의 T2와 겹쳐도 행 잠금 + `IN_P
 - 「8주차 메시징 시스템」을 「8주차 비동기 처리」 아래 「메시징 시스템 적용 — RabbitMQ」로 내렸다
 - 8주차 절 머리에 동기 → `@Async` → RabbitMQ 비교표와 절 안내를 넣었다
 - 과제 2의 한계 문단에 과제 3에서 해결한 항목을 연결했다
+
+## 8주차 과제 4: 안정적인 비동기 처리 — 중복 방지 · 실패 기록 · 트랜잭셔널 아웃박스
+
+### 결정 1 — 알림 한 건 = DB 행 하나 (엔티티 신규, 사용자 승인)
+
+- `ReservationTicketNotification`(`reservation_ticket_notification`): reservation_id 유니크, message, status(PENDING/PUBLISHED/SENDING/SENT/FAILED), attempts, last_error, published/claimed/sent_at, 인덱스 (status, created_at)
+- 메시지 본문은 `ReservationTicketMessage(notificationId)`만. `ReservationConfirmedEvent`는 지웠다(내용은 행의 message로)
+- 상태 전이는 조건부 UPDATE(JPQL @Modifying)로만 한다. 읽고 바꾸는 엔티티 메서드로는 동시 선점을 막을 수 없다
+
+### 결정 2 — 중복 처리 방지: 선점
+
+- 적용 전(과제 3 코드): 같은 메시지 5번 → 알림 5번(임시 테스트)
+- `claim`: PENDING/PUBLISHED/FAILED 또는 선점 만료(30초) SENDING일 때만 SENDING으로. 0행이면 보내지 않고 ack
+- 선점 → 발송 → 기록을 각각 짧은 트랜잭션으로 나누고 `ReservationTicketDeliverer`에는 @Transactional을 붙이지 않았다(발송 중 커넥션 점유, 선점 미커밋 방지)
+- 적용 후: 테스트에서 같은 메시지 5번 + 소비자 2개 동시 → 발송 1, 건너뜀 4, SENT/attempts 1. 실제 실행에서 SENT 알림에 메시지 3번 → 3번 모두 건너뜀
+- 남는 중복: 발송 성공 ~ SENT 커밋 사이 장애. 알림 API 멱등키로만 닫을 수 있어 README 한계로
+
+### 결정 3 — 실패 기록
+
+- 실패 시 FAILED + attempts + last_error 저장 후 다시 던짐(재시도 → DLQ는 과제 3 그대로)
+- 관리자 상태 API에 pendingNotifications, failedNotifications 추가
+- FAILED는 릴레이가 자동 재발행하지 않는다(영구 실패 무한 재시도 방지)
+
+### 결정 4 — 트랜잭셔널 아웃박스 도입 (사용자 결정)
+
+- 확정 T2(completePayment, applyRecoveredApproval의 확정 분기)에서 알림 행 INSERT → 커밋 후 @Async 즉시 발행, confirm 받으면 PUBLISHED
+- `ReservationTicketRelay`: 10초마다 10초 넘은 PENDING, 선점 만료 SENDING 재발행. 한 건 실패하면 회차 중단
+- 스케줄러 풀 2(결과 불명 결제 정리와 분리)
+- 운영 direct 모드도 같은 행·릴레이를 쓴다(DirectSender가 deliverer 직접 호출)
+- 트레이드오프: T2 INSERT 1건, 10초 폴링, 중복 발행(→ 선점이 전제). 중복 방지용 행이 어차피 필요해 추가 비용이 작다고 판단
+- 넣지 않은 것: CDC, SENT 행 정리 배치, 다중 인스턴스용 SKIP LOCKED
+
+### 실제 실행
+
+- RabbitMQ 내린 채 결제(10:10:23) → 즉시 발행 실패 → 릴레이 4회 실패 → 10:11:00 재기동 → 10:11:18 릴레이 성공 → 10:11:20 SENT(attempts 1). 과제 3에서는 같은 상황에서 알림이 사라졌다
+- 이미지: `docs/images/reliability/outbox-relay.png`
+
+### 테스트
+
+- `ReservationTicketMessagingTest`: 중복 5번, 실패 기록(FAILED/attempts 3), 발행 실패 → 릴레이 복구, 롤백 시 행·메시지 없음 추가. 6개
+- 커밋하는 통합 테스트의 정리 순서에 알림 행 삭제 추가(FK)
+- 전체 515개 중 `RefreshTokenScenarioTest` 1건이 한 번 실패했다. MySQL이 나노초를 마이크로초로 반올림해 상한을 0.5µs 넘은 기존 시각 비교 문제로, 다시 돌리면 통과한다. 이번 변경과 무관해 고치지 않았다
+
+### 변경 파일
+
+| 파일 | 내용 |
+|---|---|
+| `ReservationTicketNotification`·`TicketNotificationStatus`·`ReservationTicketNotificationRepository`(신규) | 알림 행, 상태, 조건부 UPDATE·릴레이 조회 |
+| `ReservationTicketNotificationService`·`ReservationTicketDeliverer`·`ReservationTicketRelay`(신규) | 상태 전이 트랜잭션, 선점→발송→기록, 릴레이 |
+| `ReservationTicketMessage`·`ReservationTicketDelivery`(신규), `ReservationConfirmedEvent`(삭제) | 메시지·발송 내용 |
+| `ReservationService` | 확정 시 알림 행 저장 + 이벤트 |
+| `ReservationTicketSender`·`Publisher`·`DirectSender`·`Consumer`·`Notifier`, 관리 상태 | id 기반으로 변경, PUBLISHED 기록, 건수 추가 |
+| `application.yaml` | 스케줄러 풀 2 |
+| `README.md` | 개요 표에 과제 4, 「안정적인 비동기 처리」 절 |
