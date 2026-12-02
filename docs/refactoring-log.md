@@ -3344,3 +3344,81 @@ A안은 바로 처리한다. 원래 요청의 T2와 겹쳐도 행 잠금 + `IN_P
 
 - `.env`의 토스 키가 API 개별 연동 키(`test_ck_`/`test_sk_`)로 바뀌어 있어 기동 검증에서 막혔다. `.env`는 그대로 두고, 이전 결제 세션에서 쓴 문서 공용 위젯 키를 compose 덮어쓰기 파일(scratchpad, 커밋 안 함)로 넣었다
 - 메모리 부족으로 백그라운드 로그 감시가 강제 종료됐다. Gradle 데몬을 내리고, 측정이 끝난 뒤 compose 컨테이너를 내렸다
+
+## 8주차 과제 3: 메시징 시스템 — RabbitMQ로 티켓 알림 발행·소비
+
+과제 2의 `@Async` 메모리 큐 알림을 RabbitMQ로 옮겼다. 결제 흐름(T1/토스/T2, 이벤트 발행)은 그대로다.
+
+### 결정 1 — RabbitMQ (사용자 선택)
+
+- 알림은 작업 큐(하나 받아 처리하고 끝). Kafka의 재생·여러 소비 그룹·대용량은 필요 없고, 단일 노드도 힙 0.5~1GB라 1GB EC2·로컬 메모리에 맞지 않는다
+- 건별 ack, 재시도 후 DLQ가 브로커·Spring AMQP 기능으로 된다
+- Redis Stream은 CLAUDE.md 영구 제외(Redis)라 비교만 했다
+
+### 결정 2 — 구조
+
+- Producer `ReservationTicketPublisher`: 기존 `@Async` + AFTER_COMMIT 리스너(`ReservationTicketNotifier`)가 호출. publisher confirm(simple)을 5초 기다린다. 브로커 장애가 결제 응답으로 번지지 않게 발행도 알림 풀에서 한다
+- Consumer `ReservationTicketConsumer`: `@RabbitListener`, 정상 반환 시 ack. 재시도 처음 1 + 2회(1s, 2s), `default-requeue-rejected=false`로 DLQ
+- 큐 선언은 `RabbitConfig`(durable 큐, DLX/DLQ, Jackson 3 `JacksonJsonMessageConverter`, 신뢰 패키지는 reservation dto). 반송(mandatory) 메시지는 ERROR 로그
+- 발행·소비 observation을 켜 traceId가 브로커를 건너 이어진다(실행 로그로 확인)
+- 관리자 API `ReservationTicketConsumerAdminController`: 소비자 stop/start/status(Ready·DLQ 수). `RabbitListenerEndpointRegistry`, `AmqpAdmin`
+
+### 결정 3 — 운영은 브로커 없이 (사용자 선택: 로컬만)
+
+- `notification.transport`: rabbitmq(기본) / direct(prod, 테스트 기본). `@ConditionalOnProperty`로 Publisher·Consumer·RabbitConfig·관리 API와 `ReservationTicketDirectSender`를 고른다
+- prod는 `management.health.rabbit.enabled=false`. 안 끄면 헬스 DOWN으로 배포 스크립트가 실패한다
+
+### 결정 4 — prefetch 1
+
+- 실제 실행 1회차: 소비자 2개인데 기본 prefetch 250이라 한 스레드가 쌓인 2건을 다 가져가 순서대로 처리(09:23:49, 09:23:51 모두 `-3`)
+- 2초짜리 작업이라 prefetch 1로 바꿨다. 2회차: 3건을 `-3`, `-4`가 나눠 4초에 처리(6초 → 4초)
+
+### 실제 실행
+
+- compose(db, rabbitmq, app) + Playwright로 토스 테스트 결제. 소비자 중지 → 3건 결제(응답 합계 2.54초) → Ready 3 → 재시작 → 약 4초 뒤 Ready 0, DLQ 0
+- 스크린샷 `docs/images/messaging/`: 관리 UI(중지 중 / 재시작 후), 같은 traceId 로그
+- 1회차에서 첫 결제는 위젯이 뜨기 전에 스크립트가 진행을 멈춰 결제되지 않았다(2건만 발행). 스크립트를 고쳐 2회차에 3건
+
+### 실수와 수정
+
+- 처음 메시징 테스트에서 DLQ 테스트가 실패했다. 알림이 3,365번 불렸다. `src/test/resources/application.yaml`이 메인 설정을 통째로 가려 재시도·requeue 금지·confirm 설정이 테스트에 없었고, 실패한 메시지가 끝없이 다시 큐에 들어갔다. 테스트 yaml에 같은 rabbit 설정을 넣었다
+- 운영 브로커 장애(발행 실패)는 실제로 재현하지 않았다. 설계상 `[Async]` ERROR 로그로 남고 결제 응답에는 영향이 없다
+
+### 한계
+
+- at-least-once라 알림 중복 가능, 커밋~발행 사이 유실 구간(아웃박스 필요), DLQ 자동 재발행 없음
+
+### 변경 파일
+
+| 파일 | 내용 |
+|---|---|
+| `build.gradle` | `spring-boot-starter-amqp`, `testcontainers-rabbitmq` |
+| `docker-compose.yml` | `rabbitmq:4.1-management`(5672, 15672), 앱 `RABBITMQ_HOST`·의존 |
+| `RabbitConfig`(신규) | exchange·큐·DLX/DLQ, 변환기, 반송 로그 |
+| `ReservationTicketSender`·`Publisher`·`DirectSender`·`Consumer`(신규) | 발송 방식 선택, Producer, 운영용 직접 발송, Consumer |
+| `ReservationTicketConsumerAdminService`·`Controller`·`ReservationTicketConsumerStatus`(신규) | 소비자 중지·재시작·상태 |
+| `ReservationTicketNotifier` | 직접 발송 → `ReservationTicketSender` 호출 |
+| `application.yaml`(앱·테스트) | rabbitmq 설정, transport, prod 헬스 끔 |
+| 테스트 | `ReservationTicketMessagingTest`·`RabbitMqContainerConfig`(신규). 전체 512개 통과 |
+| `README.md` | 「8주차 메시징 시스템 — RabbitMQ」 |
+
+## 8주차 과제 3 후속: 브로커 장애 재현 + README 정리
+
+### 브로커 장애 재현 — 발행이 65초 막혔다
+
+- compose에서 RabbitMQ만 내리고 테스트 결제 1건. 결제 응답 1,337ms로 정상, 그러나 커밋(09:33:48) → `[Async]` 발행 실패(09:34:53)까지 약 65초
+- 원인: 브로커가 내려가자 소비자가 재연결을 시도했고(09:33:49.975) amqp-client 기본 연결 시간 제한 60초 동안 매달렸다. 발행과 소비가 같은 `CachingConnectionFactory`라 발행 스레드가 연결 생성 잠금 뒤에서 기다렸다
+- 발행을 `@Async`로 둔 결정이 맞았다(요청 스레드였으면 결제 응답 65초). 다만 장애가 길면 알림 풀 스레드가 묶여 결국 알림을 버린다
+
+### 개선 (b8164e8)
+
+- `RabbitTemplate.setUsePublisherConnection(true)`: 발행은 별도 연결(`rabbitConnectionFactory.publisher`)
+- `spring.rabbitmq.connection-timeout: 3s`
+- 재측정: 커밋 → 발행 실패 28ms, 결제 응답 1,107ms. 브로커 재기동 시 소비자 2개 자동 재연결 확인(`rabbitmqctl list_consumers`)
+- 장애 중 발행 실패한 알림은 자동으로 다시 보내지 않는다(ERROR 로그에 내용만). 아웃박스가 필요한 한계로 남김
+
+### README 정리
+
+- 「8주차 메시징 시스템」을 「8주차 비동기 처리」 아래 「메시징 시스템 적용 — RabbitMQ」로 내렸다
+- 8주차 절 머리에 동기 → `@Async` → RabbitMQ 비교표와 절 안내를 넣었다
+- 과제 2의 한계 문단에 과제 3에서 해결한 항목을 연결했다
