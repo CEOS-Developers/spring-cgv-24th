@@ -4,11 +4,14 @@ import com.ceos.cgv.domain.movie.dto.SeatAvailabilityResponse;
 import com.ceos.cgv.domain.movie.entity.Screening;
 import com.ceos.cgv.domain.movie.service.ScreeningSeatBackfillService;
 import com.ceos.cgv.domain.movie.service.SeatAvailabilityService;
+import com.ceos.cgv.domain.notification.sender.NotificationSender;
+import com.ceos.cgv.domain.notification.sender.ReservationConfirmedNotification;
 import com.ceos.cgv.domain.reservation.dto.ReservationResponse;
 import com.ceos.cgv.domain.reservation.dto.ReservedSeatRequest;
 import com.ceos.cgv.domain.reservation.dto.SeatHoldCreateRequest;
 import com.ceos.cgv.domain.reservation.enums.ReservationStatus;
 import com.ceos.cgv.domain.reservation.entity.Reservation;
+import com.ceos.cgv.domain.reservation.event.ReservationConfirmedEvent;
 import com.ceos.cgv.domain.reservation.repository.ReservationRepository;
 import com.ceos.cgv.domain.reservation.repository.ReservedSeatRepository;
 import com.ceos.cgv.domain.reservation.service.hold.SeatHoldCreationService;
@@ -27,6 +30,8 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.event.ApplicationEvents;
+import org.springframework.test.context.event.RecordApplicationEvents;
 import org.springframework.transaction.IllegalTransactionStateException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -39,10 +44,15 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @SpringBootTest(properties = "spring.jpa.open-in-view=false")
 @DirtiesContext
+@RecordApplicationEvents
 class ReservationPaymentIntegrationTest extends ReservationDatabaseIntegrationTest {
     private static final AtomicLong IDS = new AtomicLong(10000);
     private static final Instant NOW = Instant.parse("2030-01-01T01:00:00Z");
@@ -58,6 +68,8 @@ class ReservationPaymentIntegrationTest extends ReservationDatabaseIntegrationTe
     @Autowired SeatAvailabilityService availability;
     @Autowired ScreeningSeatBackfillService backfill;
     @MockitoBean(name = "seatHoldClock") Clock clock;
+    @MockitoBean NotificationSender notificationSender;
+    @Autowired ApplicationEvents events;
     private TransactionTemplate tx;
     private long userId;
     private long movieId;
@@ -135,6 +147,33 @@ class ReservationPaymentIntegrationTest extends ReservationDatabaseIntegrationTe
         tx.executeWithoutResult(ignored -> payments.confirmPayment(reservationId, userId));
         assertThat(status()).isEqualTo("RESERVED");
         assertThat(occupant(1)).isEqualTo(reservationId);
+    }
+
+    @Test
+    void 승인_완료는_예매_확정_이벤트를_한_번만_발행하고_커밋_뒤_알림을_보낸다() {
+        start();
+        tx.executeWithoutResult(ignored -> payments.confirmPayment(reservationId, userId));
+        // 이미 확정된 예약을 다시 승인해도 상태 전환이 없으므로 이벤트를 다시 발행하지 않는다.
+        tx.executeWithoutResult(ignored -> payments.confirmPayment(reservationId, userId));
+
+        assertThat(events.stream(ReservationConfirmedEvent.class))
+                .containsExactly(new ReservationConfirmedEvent(reservationId, userId, NOW));
+        verify(notificationSender, timeout(5000))
+                .send(new ReservationConfirmedNotification(reservationId, userId, NOW));
+        verify(notificationSender, after(300).times(1)).send(any());
+    }
+
+    @Test
+    void 이벤트를_발행한_트랜잭션이_롤백되면_알림을_보내지_않는다() {
+        start();
+        assertThatThrownBy(() -> tx.executeWithoutResult(ignored -> {
+            payments.confirmPayment(reservationId, userId);
+            throw new IllegalStateException("rollback after event publication");
+        })).isInstanceOf(IllegalStateException.class);
+
+        assertThat(events.stream(ReservationConfirmedEvent.class)).hasSize(1);
+        assertThat(status()).isEqualTo("PAYMENT_PENDING");
+        verify(notificationSender, after(500).never()).send(any());
     }
 
     @Test

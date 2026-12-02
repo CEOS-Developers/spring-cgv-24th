@@ -32,6 +32,7 @@ dependencies {
     runtimeOnly 'io.jsonwebtoken:jjwt-impl:0.13.0'
     runtimeOnly 'io.jsonwebtoken:jjwt-jackson:0.13.0'
     implementation 'org.springframework.boot:spring-boot-starter-actuator'
+    implementation 'org.springframework.boot:spring-boot-starter-amqp'
 	runtimeOnly 'io.micrometer:micrometer-registry-prometheus'
     compileOnly 'org.projectlombok:lombok'
 	runtimeOnly 'com.h2database:h2'
@@ -41,6 +42,8 @@ dependencies {
 	testImplementation 'org.springframework.boot:spring-boot-starter-validation-test'
 	testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
 	testImplementation 'org.testcontainers:testcontainers-mysql'
+	testImplementation 'org.testcontainers:testcontainers-rabbitmq'
+	testImplementation 'org.awaitility:awaitility'
 	testCompileOnly 'org.projectlombok:lombok'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 	testAnnotationProcessor 'org.projectlombok:lombok'
@@ -55,8 +58,27 @@ tasks.withType(Jar).configureEach {
 }
 
 tasks.named('test') {
-	useJUnitPlatform()
+	// rabbitmq 태그 테스트는 Docker 의 RabbitMQ 가 필요하므로 기본 test 에서 제외하고 rabbitmqTest 로 따로 돌린다.
+	useJUnitPlatform {
+		excludeTags 'rabbitmq'
+	}
 	systemProperty 'cgv.test.database', 'h2'
+}
+
+tasks.register('rabbitmqTest', Test) {
+	description = 'Runs RabbitMQ notification tests against a disposable RabbitMQ container with H2 (requires Docker).'
+	group = 'verification'
+	testClassesDirs = sourceSets.test.output.classesDirs
+	classpath = sourceSets.test.runtimeClasspath
+	useJUnitPlatform {
+		includeTags 'rabbitmq'
+	}
+	systemProperty 'cgv.test.database', 'h2'
+	// Every invocation verifies a fresh broker rather than reuse an earlier result.
+	outputs.upToDateWhen { false }
+	testLogging {
+		events 'passed', 'failed'
+	}
 }
 
 tasks.register('mysqlTest', Test) {

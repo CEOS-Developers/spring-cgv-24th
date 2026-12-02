@@ -12,6 +12,9 @@ spring:
       ddl-auto: create
 
 cgv:
+  notification:
+    # 기존 테스트가 알림 지연을 기다리지 않도록 지연을 없앤다.
+    simulated-delay: 0ms
   jwt:
     secret-base64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
     access-token-seconds: 1800
