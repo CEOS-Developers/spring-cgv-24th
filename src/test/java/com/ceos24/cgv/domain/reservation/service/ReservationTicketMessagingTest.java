@@ -27,15 +27,18 @@ import jakarta.persistence.PersistenceContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.amqp.AmqpConnectException;
 import org.springframework.amqp.core.AmqpAdmin;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Import;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.net.ConnectException;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -71,6 +74,9 @@ class ReservationTicketMessagingTest {
     @Autowired TransactionTemplate transactionTemplate;
     @MockitoBean TossPaymentsClient tossPaymentsClient;
     @MockitoSpyBean NotificationClient notificationClient;
+    @MockitoSpyBean ReservationTicketPublisher ticketPublisher;
+    @Autowired ReservationTicketRelay ticketRelay;
+    @Autowired ApplicationEventPublisher eventPublisher;
 
     @PersistenceContext EntityManager em;
 
@@ -199,6 +205,47 @@ class ReservationTicketMessagingTest {
         PaymentOrderResponse order = reservationService.createPaymentOrder(reservationId, ownerId);
         return reservationPaymentService.confirm(reservationId, ownerId,
                 new PaymentConfirmRequest("tgen_" + order.orderId(), order.orderId(), order.amount()));
+    }
+
+    // 커밋 직후 브로커가 죽어 있던 경우. 과제 3까지는 알림이 사라졌다.
+    @Test
+    void 커밋_직후_발행이_실패해도_알림_행이_남아_릴레이가_다시_보낸다() {
+        doThrow(new AmqpConnectException(new ConnectException("broker down")))
+                .doCallRealMethod()
+                .when(ticketPublisher).send(anyLong());
+
+        Long reservationId = confirm(hold(1)).id();
+
+        verify(ticketPublisher, timeout(5_000)).send(anyLong());
+        await(() -> notificationOf(reservationId).getStatus() == TicketNotificationStatus.PENDING
+                && consumerAdminService.status().pendingNotifications() == 1);
+        verify(notificationClient, never()).send(anyLong(), anyString());
+
+        int relayed = ticketRelay.relayPendingCreatedBefore(LocalDateTime.now().plusSeconds(1));
+
+        assertThat(relayed).isEqualTo(1);
+        verify(notificationClient, timeout(5_000)).send(eq(ownerId), anyString());
+        await(() -> notificationOf(reservationId).getStatus() == TicketNotificationStatus.SENT);
+    }
+
+    // 확정이 롤백되면 알림 행도 함께 사라지고, 커밋 후 리스너가 돌지 않아 메시지도 없다.
+    @Test
+    void 확정이_롤백되면_알림_행도_메시지도_남지_않는다() {
+        Long reservationId = hold(1);
+
+        transactionTemplate.executeWithoutResult(status -> {
+            Reservation reservation = em.find(Reservation.class, reservationId);
+            ReservationTicketNotification notification = ReservationTicketNotification.forConfirmed(reservation);
+            em.persist(notification);
+            eventPublisher.publishEvent(new ReservationTicketMessage(notification.getId()));
+            status.setRollbackOnly();
+        });
+
+        verify(ticketPublisher, after(1_000).never()).send(anyLong());
+        Long count = transactionTemplate.execute(s -> em.createQuery(
+                "select count(n) from ReservationTicketNotification n", Long.class).getSingleResult());
+        assertThat(count).isZero();
+        assertThat(ticketRelay.relayPendingCreatedBefore(LocalDateTime.now().plusSeconds(1))).isZero();
     }
 
     private ReservationTicketNotification notificationOf(Long reservationId) {

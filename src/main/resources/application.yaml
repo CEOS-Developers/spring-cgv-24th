@@ -54,6 +54,12 @@ spring:
           max-retries: 2
           initial-interval: 1s
           multiplier: 2
+  # 스케줄 작업이 둘이다: 결과 불명 결제 정리(토스 호출, 1분)와 알림 아웃박스 릴레이(10초). 기본 스레드 1개면
+  # 릴레이가 토스 응답을 기다리는 정리 뒤에 밀린다.
+  task:
+    scheduling:
+      pool:
+        size: 2
   cache:
     type: caffeine
     cache-names: movies
