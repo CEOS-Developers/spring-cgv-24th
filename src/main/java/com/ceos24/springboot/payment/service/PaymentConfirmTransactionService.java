@@ -2,6 +2,7 @@ package com.ceos24.springboot.payment.service;
 
 import com.ceos24.springboot.global.exception.ErrorCode;
 import com.ceos24.springboot.global.exception.GlobalException;
+import com.ceos24.springboot.notification.event.PaymentCompletedEvent;
 import com.ceos24.springboot.payment.domain.*;
 import com.ceos24.springboot.payment.dto.*;
 import com.ceos24.springboot.payment.config.TossPaymentProperties;
@@ -9,6 +10,7 @@ import com.ceos24.springboot.payment.repository.PaymentRepository;
 import com.ceos24.springboot.payment.service.target.PaymentTarget;
 import com.ceos24.springboot.payment.service.target.PaymentTargetResolver;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -24,6 +26,7 @@ public class PaymentConfirmTransactionService {
     private final TossPaymentProperties properties;
     private final PaymentRepository paymentRepository;
     private final PaymentTargetResolver targetResolver;
+    private final ApplicationEventPublisher eventPublisher;
 
     public record ConfirmContext(
             Long userId,
@@ -114,6 +117,10 @@ public class PaymentConfirmTransactionService {
                     .atZoneSameInstant(clock.getZone()).toLocalDateTime();
             payment.complete(approvedAt, remote.method());
             target.completePayment();
+
+            eventPublisher.publishEvent(
+                    new PaymentCompletedEvent(payment.getId())
+            );
         } else if (isConfirmedFailure(payment, remote)) {
             payment.markFailed();
             target.failPayment(LocalDateTime.now(clock));
