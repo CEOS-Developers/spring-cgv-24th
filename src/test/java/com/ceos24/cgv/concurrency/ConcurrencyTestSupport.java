@@ -12,6 +12,7 @@ import com.ceos24.cgv.domain.movie.entity.Movie;
 import com.ceos24.cgv.domain.movie.enums.AgeRating;
 import com.ceos24.cgv.domain.movie.enums.MovieStatus;
 import com.ceos24.cgv.domain.movie.repository.MovieRepository;
+import com.ceos24.cgv.domain.notification.repository.NotificationHistoryRepository;
 import com.ceos24.cgv.domain.payment.client.TossPaymentClient;
 import com.ceos24.cgv.domain.payment.client.dto.TossPaymentResponse;
 import com.ceos24.cgv.domain.payment.entity.Payment;
@@ -90,9 +91,12 @@ abstract class ConcurrencyTestSupport {
     protected PaymentRepository paymentRepository;
     @Autowired
     protected PaymentCancelRepository paymentCancelRepository;
+    @Autowired
+    protected NotificationHistoryRepository notificationHistoryRepository;
 
     @AfterEach
     void cleanUp() {
+        notificationHistoryRepository.deleteAllInBatch();
         paymentCancelRepository.deleteAllInBatch();
         paymentRepository.deleteAllInBatch();
         reservationSeatRepository.deleteAllInBatch();

@@ -7,6 +7,7 @@ import com.ceos24.cgv.domain.payment.dto.request.PaymentConfirmRequest;
 import com.ceos24.cgv.domain.payment.dto.response.PaymentResponse;
 import com.ceos24.cgv.domain.payment.entity.Payment;
 import com.ceos24.cgv.domain.payment.entity.PaymentCancel;
+import com.ceos24.cgv.domain.payment.event.PaymentApprovedEvent;
 import com.ceos24.cgv.domain.payment.enums.PaymentCancelStatus;
 import com.ceos24.cgv.domain.payment.enums.PaymentStatus;
 import com.ceos24.cgv.domain.payment.exception.PaymentErrorStatus;
@@ -15,6 +16,7 @@ import com.ceos24.cgv.domain.payment.repository.PaymentRepository;
 import com.ceos24.cgv.domain.reservation.service.ReservationService;
 import com.ceos24.cgv.global.exception.GeneralException;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -41,6 +43,7 @@ public class PaymentService {
 	private final OrderService orderService;
 	private final ReservationService reservationService;
 	private final Clock clock;
+	private final ApplicationEventPublisher eventPublisher;
 
 	// completed가 있으면 이미 끝난 취소 요청, 없으면 토스 호출이 필요한 취소 건
 	public record CancelStart(PaymentResponse completed, Long cancelId, String paymentKey, String tossOrderId, Integer amount,
@@ -100,6 +103,7 @@ public class PaymentService {
 
 		payment.approve(toss.paymentKey(), toss.method(), toss.approvedAt().toInstant());
 		handleApproved(payment);
+		eventPublisher.publishEvent(PaymentApprovedEvent.from(payment));
 		return toResponse(payment);
 	}
 

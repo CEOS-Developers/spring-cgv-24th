@@ -2526,3 +2526,328 @@ TTL은 오래된 값이 남아 있을 수 있는 시간의 상한일 뿐, 정합
 </details>
 
 </details>
+
+<details>
+<summary><h2>📨 비동기 처리</h2></summary>
+
+<details>
+<summary><h3>1. 비동기 처리 정리</h3></summary>
+
+### 동기 / 비동기, 블로킹 / 논블로킹
+
+두 개념은 보는 기준이 다릅니다.
+
+- **동기 / 비동기**: 작업 결과를 누가 챙기는가. 호출한 쪽이 결과를 직접 받아 다음 일을 이어가면 동기, 작업이 끝났을 때 콜백·이벤트 등으로 알려주면 비동기입니다.
+- **블로킹 / 논블로킹**: 호출한 함수가 제어권을 언제 돌려주는가. 작업이 끝날 때까지 돌려주지 않으면 블로킹, 바로 돌려주면 논블로킹입니다.
+
+| 조합         | 동작                                  | 예시                                                                       |
+|------------|-------------------------------------|--------------------------------------------------------------------------|
+| 동기 + 블로킹   | 호출 후 끝날 때까지 멈춰 있다가 결과를 받아 이어감       | JDBC 쿼리, `RestClient` 호출. 현재 토스 결제 승인 API 호출                             |
+| 동기 + 논블로킹  | 제어권은 바로 돌아오지만 완료 여부를 호출한 쪽이 계속 확인   | `Future.isDone()`을 반복 확인하는 폴링, 논블로킹 소켓 `read()` 반복 호출                    |
+| 비동기 + 블로킹  | 다른 스레드에 맡겼지만 결국 결과를 기다리며 멈춤         | `CompletableFuture`를 만들고 바로 `get()`으로 대기. 비동기의 이점이 거의 없음                 |
+| 비동기 + 논블로킹 | 맡기고 바로 다음 일을 하며, 끝나면 콜백·이벤트로 결과를 받음 | `@Async`, `CompletableFuture.thenAccept`, `WebClient`, 이번에 적용한 메시지 발행·소비 |
+
+### Spring `@Async` 동작 방식
+
+1. `@EnableAsync`를 붙이면 `AsyncAnnotationBeanPostProcessor`가 `@Async`가 붙은 Bean을 프록시로 감쌉니다.
+2. 프록시를 통해 메서드를 호출하면 `AsyncExecutionInterceptor`가 실제 호출을 작업으로 만들어 `TaskExecutor`에 제출하고 바로 반환합니다.
+3. 실행기는 `@Async("이름")`으로 지정한 Bean, 없으면 `AsyncConfigurer`나 기본 실행기(Spring Boot의 `applicationTaskExecutor`)를 사용합니다.
+4. 반환 타입은 `void` 또는 `Future`/`CompletableFuture`만 의미가 있습니다. `void`에서 난 예외는 호출한 쪽에 전달되지 않고 `AsyncUncaughtExceptionHandler`로 갑니다.
+
+### Self-Invocation 문제
+
+`@Transactional`과 같은 프록시 방식이라, 같은 클래스 안에서 `this.asyncMethod()`로 호출하면 프록시를 거치지 않아 **그냥 같은 스레드에서 동기로** 실행됩니다. 예외도 나지 않아서 비동기가 적용되지 않은 걸 알아차리기 어렵습니다.
+
+해결 방법
+
+- **별도 Bean으로 분리** (권장): 비동기 메서드를 다른 클래스로 옮겨 주입받아 호출합니다. 이번 구현도 결제 서비스는 이벤트만 발행하고, 비동기 처리는 별도 Bean(`PaymentNotificationProducer`)이 맡습니다.
+- 자기 자신의 프록시를 주입받아(`@Lazy` self 주입) 호출하거나, `AopContext.currentProxy()`를 사용합니다. 구조가 어색해져 잘 쓰지 않습니다.
+- AspectJ 위빙 모드로 바꾸면 프록시가 아니라 바이트코드에 적용돼 내부 호출에도 동작합니다. 설정 부담이 큽니다.
+
+### 스레드 풀 설정
+
+`ThreadPoolTaskExecutor`(내부적으로 `ThreadPoolExecutor`)는 작업이 들어오면 아래 순서로 처리합니다.
+
+1. 실행 중인 스레드가 **CorePoolSize**보다 적으면 새 스레드를 만듭니다.
+2. Core가 모두 바쁘면 **QueueCapacity**만큼 큐에 쌓습니다.
+3. 큐까지 가득 차야 **MaxPoolSize**까지 스레드를 더 만듭니다.
+4. 그래도 넘치면 `RejectedExecutionHandler`(거부 정책)가 처리합니다. (Abort: 예외, CallerRuns: 호출한 스레드가 직접 실행, Discard: 버림)
+
+큐 기본값이 `Integer.MAX_VALUE`라 기본 설정에서는 큐가 차지 않아 MaxPoolSize까지 늘어나지 않습니다. 큐에 쌓인 작업은 메모리에만 있어서 서버가 내려가면 사라집니다.
+
+스레드 수를 늘릴 때 고려할 점
+
+- **작업 성격**: CPU를 쓰는 작업은 코어 수 이상 늘려도 문맥 전환만 늘어납니다. 외부 응답을 기다리는 I/O 작업은 코어 수보다 많아도 됩니다.
+- **자원 비용**: 스레드마다 스택 메모리(기본 약 1MB)를 쓰고, 스레드가 많을수록 문맥 전환 비용이 커집니다.
+- **하위 자원으로 병목이 옮겨감**: 스레드가 DB 커넥션 풀이나 외부 API 호출 한도보다 많으면 그쪽에서 대기하거나 장애를 키웁니다.
+- **큐 크기와 거부 정책**: 큐가 크면 지연이 길어지고 장애 시 잃는 작업도 많아집니다. 넘친 작업을 버릴지, 호출한 쪽이 처리할지 정해야 합니다.
+
+</details>
+
+<details>
+<summary><h3>2. CGV 서비스에 비동기 적용</h3></summary>
+
+### 대상: 결제 승인 후 완료 알림
+
+결제가 승인되면 사용자에게 예매·구매 완료 알림(알림톡, 메일 등)을 보내는 기능을 추가하고 비동기로 처리했습니다.
+
+- 실제로는 외부 발송 API라 느리고 실패할 수 있습니다. 외부 API가 없어 `NotificationSender`에서 `Thread.sleep(2초)`로 지연을 재현했습니다.
+- 알림이 늦거나 실패해도 결제 결과는 바뀌면 안 됩니다. 알림 때문에 결제 응답이 늦어지거나 결제가 실패하는 건 맞지 않습니다.
+- 결제 승인은 `PaymentService.completeApproval` 한 곳에서 확정되고, 결제 자동 복구 스케줄러도 이 메서드를 거칩니다. 이벤트를 한 곳에서만 발행해도 모든 승인 경로가 처리됩니다.
+
+### 응답 전에 끝나야 하는 작업과 이후에 해도 되는 작업
+
+| 응답 전에 반드시 완료                   | 응답 후 처리해도 됨         |
+|--------------------------------|---------------------|
+| 토스 승인, 결제 DONE 반영, 예매 확정·재고 차감 | 완료 알림 발송            |
+| 실패하면 돈만 내고 좌석·상품을 못 받음         | 실패해도 예매는 유효, 재발송 가능 |
+| 결과가 응답에 들어감                    | 응답에 필요한 값이 없음       |
+
+기준은 "실패했을 때 사용자 요청 자체를 실패로 돌려야 하는가"와 "응답에 결과가 필요한가"입니다. 둘 다 아니면 응답 뒤로 미뤘습니다.
+
+### 구현
+
+```java
+// PaymentService.completeApproval - 승인 확정 트랜잭션 안에서 이벤트만 발행
+payment.approve(toss.paymentKey(), toss.method(), toss.approvedAt().toInstant());
+handleApproved(payment);
+eventPublisher.publishEvent(PaymentApprovedEvent.from(payment));
+```
+
+```java
+// 3단계에서 RabbitMQ 발행(PaymentNotificationProducer)으로 바뀐 2단계 리스너
+@Async(AsyncConfig.NOTIFICATION_EXECUTOR)
+@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+public void onPaymentApproved(PaymentApprovedEvent event) {
+	notificationSender.sendPaymentApproved(event);
+}
+```
+
+- `@TransactionalEventListener(AFTER_COMMIT)`: 커밋된 뒤에만 실행합니다. 승인 확정이 롤백되면(주문 확정 실패 후 보상 취소 등) 완료 알림이 나가지 않습니다.
+- `@Async`: 커밋 뒤 실행되더라도 요청 스레드에서 돌면 응답이 2초 늦어집니다. 전용 스레드 풀에서 실행해 응답과 분리했습니다.
+- 리스너는 결제 서비스와 다른 Bean이라 Self-Invocation 문제가 없습니다.
+
+### 스레드 풀 (`AsyncConfig`)
+
+| 설정            | 값                  | 이유                                            |
+|---------------|--------------------|-----------------------------------------------|
+| CorePoolSize  | 2                  | 결제 승인은 초당 수 건 수준이고, 알림 발송은 외부 응답 대기라 적게 시작    |
+| MaxPoolSize   | 4                  | 몰릴 때만 늘림. 외부 발송 API 호출 한도를 넘지 않는 선            |
+| QueueCapacity | 100                | 기본값(무제한)이면 Max가 의미 없고 메모리가 계속 늘어날 수 있어 제한     |
+| 거부 정책         | CallerRunsPolicy   | 넘치면 요청 스레드가 직접 실행. 응답은 늦어지지만 알림을 버리지 않음       |
+| 종료 시          | 작업 완료 대기 (최대 30초)  | 배포 중 큐에 남은 알림을 최대한 처리                         |
+| TaskDecorator | `MdcTaskDecorator` | 요청의 traceId를 비동기 스레드로 넘겨 요청 로그와 알림 로그를 묶어서 조회 |
+
+### 비동기 작업에서 예외가 나면
+
+- `void` 메서드라 예외가 호출한 쪽(결제 요청)으로 전달되지 않습니다. 결제는 그대로 DONE으로 응답됩니다.
+- 대신 아무도 모르게 사라질 수 있어 `AsyncConfigurer.getAsyncUncaughtExceptionHandler()`로 ERROR 로그를 남기게 했습니다.
+
+```
+ERROR [notification-1] [5c5d5974...] AsyncConfig : 비동기 작업 실패 method=onPaymentApproved params=[PaymentApprovedEvent[paymentId=1, userId=2, reservationId=null, orderId=1, amount=10000]]
+```
+
+- `CompletableFuture`를 반환했다면 예외가 Future에 담겨 호출한 쪽에서 `exceptionally` 등으로 처리할 수 있습니다.
+- 한계: 로그만 남고 다시 보내지는 않습니다. 실행기 큐도 메모리에 있어 서버가 재시작되면 아직 처리하지 못한 알림이 사라집니다. 이 문제 때문에 3단계에서 메시징 시스템을 적용했습니다.
+
+### 측정
+
+`PaymentNotificationAsyncIntegrationTest`에서 로컬 MySQL로 `PaymentFacade.confirm`을 호출해 측정했습니다 (토스는 Mock, 알림 지연 2초). Before는 `@Async`만 빼고 같은 테스트를 실행했습니다.
+
+| 항목            | Before (`@Async` 없음) | After    |
+|---------------|----------------------|----------|
+| 결제 승인 응답 시간   | 2098ms               | **19ms** |
+| 알림 발송 완료까지 시간 | 2097ms               | 2022ms   |
+
+- Before는 커밋 뒤 리스너가 요청 스레드에서 실행돼 알림이 끝나야 응답했습니다.
+- After는 응답이 먼저 나가고 알림은 약 2초 뒤 `notification-*` 스레드에서 끝났습니다. 실제 작업 시간은 줄지 않고, 사용자가 기다리는 시간만 줄었습니다.
+- 알림 발송이 예외를 던지게 한 테스트에서도 결제는 DONE으로 응답·저장됐습니다.
+
+</details>
+
+<details>
+<summary><h3>3. 메시징 시스템 적용 (RabbitMQ)</h3></summary>
+
+### RabbitMQ를 선택한 이유
+
+|            | RabbitMQ                                       | Redis Stream                             | Kafka                       |
+|------------|------------------------------------------------|------------------------------------------|-----------------------------|
+| 성격         | 메시지 브로커 (큐에서 처리하면 삭제)                          | Redis 자료구조 (로그처럼 쌓임)                     | 분산 로그 (보관하며 여러 번 읽음)        |
+| ack / 재전달  | 기본 제공. 연결이 끊기면 자동 재전달                          | XACK, Pending 목록은 있지만 재처리(XCLAIM)는 직접 구현 | offset 커밋 방식                |
+| 재시도 / DLQ  | Dead Letter Exchange 기본 제공, Spring AMQP 재시도 설정 | 직접 구현                                    | 직접 구현 (Spring Kafka가 일부 지원) |
+| 운영 부담      | 컨테이너 1개, 메모리 수백 MB 이하                          | Redis가 이미 있다면 가장 가벼움                     | 브로커 운영 부담이 크고 메모리도 많이 씀     |
+| 강점이 나오는 상황 | 작업 단위 메시지를 안정적으로 한 번씩 처리                       | 이미 Redis를 쓰는 서비스의 가벼운 큐                  | 대용량 이벤트 스트림, 여러 소비자가 재처리    |
+
+- 알림 발송은 "작업 하나를 한 번 처리하고 끝"인 메시지입니다. 처리 기록을 오래 보관하거나 여러 서비스가 다시 읽을 일이 없어 Kafka는 과합니다. 현재 EC2에 app·MySQL·Alloy가 같이 떠 있어 Kafka 브로커를 추가하기도 부담스럽습니다.
+- 현재 Redis를 쓰지 않아 Redis Stream의 장점(이미 있는 인프라 재사용)이 없고, 4단계의 재시도·실패 처리를 직접 구현해야 합니다.
+- RabbitMQ는 ack·재전달·DLQ를 기본으로 지원해 4단계 요구사항을 설정 위주로 풀 수 있고, 관리 화면에서 큐에 쌓인 메시지를 바로 확인할 수 있습니다.
+
+### 구조
+
+```
+[요청 스레드] PaymentService.completeApproval (트랜잭션)
+      │  publishEvent(PaymentApprovedEvent)
+      ▼  커밋 후 (AFTER_COMMIT)
+[notification 스레드] PaymentNotificationProducer ──▶ cgv.notification (direct exchange)
+                                                            │ routing key: payment.approved
+                                                            ▼
+                                              notification.payment-approved (durable queue)
+                                                            │
+                                                            ▼
+[Consumer 스레드] PaymentNotificationConsumer ──▶ PaymentNotificationService.sendOnce ──▶ NotificationSender
+```
+
+- Producer: 2단계의 리스너를 RabbitMQ 발행으로 바꿨습니다. 발행 자체는 빠르지만 브로커 연결이 늦거나 끊기면 응답이 막힐 수 있어 `@Async`는 유지했습니다.
+- Consumer: `@RabbitListener`로 받아 알림을 보냅니다. 메시지는 JSON(`JacksonJsonMessageConverter`)으로 주고받고, 리스너 파라미터 타입으로 역직렬화합니다.
+- 큐와 exchange는 durable, 메시지는 persistent(RabbitTemplate 기본값)라 브로커가 재시작돼도 처리 전 메시지가 남습니다.
+
+### 발행 이후 작업이 끝나기까지의 흐름
+
+1. 결제 승인 트랜잭션이 커밋됩니다. 이 시점에 결제·예매·재고가 확정됩니다.
+2. 커밋 후 이벤트 리스너가 `notification` 스레드에서 메시지를 exchange로 발행하고, 요청 스레드는 바로 응답합니다.
+3. exchange가 routing key로 큐에 메시지를 넣고, 브로커가 디스크에 저장합니다.
+4. Consumer가 메시지를 받아 처리합니다. 처리하는 동안 메시지는 unacked 상태로 브로커에 남아 있습니다.
+5. 리스너 메서드가 정상 종료되면 ack를 보내고 브로커가 메시지를 삭제합니다. 예외가 나면 재시도·DLQ로 넘어갑니다(4단계).
+6. Consumer가 ack 전에 죽으면 연결이 끊기면서 메시지가 다시 큐로 돌아가 다른 Consumer가 받습니다.
+
+측정 (`PaymentNotificationAsyncIntegrationTest`, 알림 지연 2초): 결제 승인 응답 **39ms**, 알림 발송 완료까지 2075ms. 브로커를 거쳐도 응답 시간은 2단계와 비슷합니다.
+
+### Consumer를 멈춘 상태에서 발행하기
+
+`PaymentNotificationMessagingIntegrationTest`에서 `RabbitListenerEndpointRegistry`로 Consumer 컨테이너를 멈춘 뒤 결제 3건을 승인하고, 다시 시작했습니다.
+
+```
+[Consumer 중지] 결제 승인 3건, 큐 대기 메시지 3건
+(Consumer 시작)
+[ationConsumer-1] NotificationSender : 결제 완료 알림 발송 paymentId=1 userId=2 reservationId=null orderId=1
+[ationConsumer-1] NotificationSender : 결제 완료 알림 발송 paymentId=2 userId=2 reservationId=null orderId=2
+[ationConsumer-1] NotificationSender : 결제 완료 알림 발송 paymentId=3 userId=2 reservationId=null orderId=3
+[Consumer 재시작] 알림 발송 3건, 큐 대기 메시지 0건
+```
+
+- Consumer가 없는 동안 결제 응답은 정상으로 나갔고, 메시지는 큐에 쌓여 기다렸습니다.
+- 다시 시작하자 쌓인 메시지를 발행 순서대로 처리했고 큐가 비었습니다. `@Async`만 쓸 때는 처리하는 쪽이 멈추면(서버 재시작) 작업이 사라졌지만, 이제는 브로커가 보관합니다.
+
+### 설정과 배포
+
+- 로컬: `docker run -d --name cgv-rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:4-management` (관리 화면 `localhost:15672`)
+- 접속 정보는 `RABBITMQ_HOST/PORT/USERNAME/PASSWORD` 환경 변수, 없으면 로컬 기본값을 씁니다.
+- `compose.yml`에 `rabbitmq` 서비스를 추가하고 app이 healthy 상태 이후에 뜨도록 했습니다. RabbitMQ는 hostname으로 노드 이름을 정하고 데이터도 노드 이름별로 저장해서, 컨테이너를 다시 만들어도 같은 데이터를 쓰도록 `hostname`을 고정했습니다. 관리 화면은 `127.0.0.1`에만 열었습니다.
+- CI·CD 테스트 job에도 RabbitMQ 서비스를 추가했고, `deploy.sh`는 MySQL과 함께 RabbitMQ 준비를 먼저 확인합니다.
+- 테스트 프로필은 Consumer 자동 시작을 껐습니다. 테스트 컨텍스트가 여러 개 캐시되면 각 컨텍스트의 Consumer가 같은 큐를 나눠 가져가 결과가 흔들리기 때문에, Consumer가 필요한 테스트에서만 직접 시작·중지합니다.
+- 서버 비용 때문에 EC2를 내린 상태라 이번 주차 내용은 로컬 Docker의 RabbitMQ로만 검증했습니다.
+
+</details>
+
+<details>
+<summary><h3>4. 안정적인 비동기 처리</h3></summary>
+
+### 같은 메시지가 두 번 전달되면
+
+RabbitMQ는 기본적으로 "최소 한 번" 전달합니다. Consumer가 알림을 보낸 뒤 ack를 보내기 전에 죽거나 연결이 끊기면, 브로커는 처리되지 않은 것으로 보고 같은 메시지를 다시 전달합니다. 발행 쪽에서 재시도하는 경우에도 같은 메시지가 두 번 들어갈 수 있습니다.
+
+알림은 되돌릴 수 없어 사용자가 같은 알림을 여러 번 받게 됩니다. 쿠폰 지급이나 포인트 적립 같은 작업이었다면 데이터가 실제로 두 번 반영됩니다.
+
+같은 메시지를 큐에 3번 넣어 확인했습니다 (`PaymentNotificationMessagingIntegrationTest`).
+
+| 항목        | 개선 전 | 개선 후  |
+|-----------|------|-------|
+| 알림 발송 횟수  | 3    | **1** |
+| 처리 기록     | -    | 1건    |
+| 큐에 남은 메시지 | 0    | 0     |
+
+```
+[ationConsumer-3] PaymentNotificationService : 이미 처리된 결제 완료 알림 건너뜀 paymentId=1000
+[ationConsumer-3] PaymentNotificationService : 이미 처리된 결제 완료 알림 건너뜀 paymentId=1000
+[중복 전달] 같은 메시지 3회 전달, 알림 발송 1회, 처리 기록 1건, 큐 대기 0건
+```
+
+### 개선 1: 처리 기록으로 중복 처리 방지
+
+`notification_history` 테이블에 `payment_id` 유니크 제약을 두고, 발송 전에 기록을 먼저 넣어 선점합니다.
+
+```java
+@Transactional
+public void sendOnce(PaymentApprovedEvent event) {
+	if (notificationHistoryRepository.insertIfAbsent(event.paymentId(), Instant.now(clock)) == 0) {
+		log.info("이미 처리된 결제 완료 알림 건너뜀 paymentId={}", event.paymentId());
+		return;
+	}
+	notificationSender.sendPaymentApproved(event);
+}
+```
+
+```sql
+INSERT IGNORE INTO notification_history (payment_id, processed_at) VALUES (:paymentId, :processedAt)
+```
+
+- 결제 1건당 완료 알림은 1번이라 `paymentId`를 멱등 키로 썼습니다.
+- `exists` 조회 후 저장하면 두 Consumer가 동시에 "없음"을 보고 둘 다 보낼 수 있습니다. 유니크 제약에 맡기면 동시에 들어와도 한쪽은 먼저 넣은 트랜잭션이 끝날 때까지 기다린 뒤 0건으로 끝납니다.
+- `save` 후 `DataIntegrityViolationException`을 잡는 방식은 트랜잭션이 rollback-only가 돼 커밋할 때 `UnexpectedRollbackException`이 납니다. 그래서 중복이면 0을 반환하는 `INSERT IGNORE`를 썼습니다.
+- 기록 저장과 발송이 한 트랜잭션이라 발송이 실패하면 기록도 롤백됩니다. 그래서 재전달된 메시지가 다시 발송할 수 있습니다.
+
+남은 한계
+
+- 발송하는 동안 DB 커넥션을 잡고 있습니다. Consumer 동시 처리 수만큼만 커넥션을 쓰지만, 발송이 길어지면 커넥션 풀을 압박합니다. 처리 상태(처리 중/완료)를 두고 트랜잭션을 나누면 해결되지만, 처리 중에 죽은 건을 정리하는 로직이 추가로 필요해 이번에는 단순한 쪽을 택했습니다.
+- 발송은 성공했는데 커밋 직전에 죽으면 기록이 없어 다시 발송됩니다. 외부 시스템과 DB를 한 트랜잭션으로 묶을 수는 없어서, 완전히 막으려면 발송 API가 멱등 키를 지원해야 합니다.
+
+### Consumer에서 예외가 나면
+
+3단계 상태에서는 리스너가 예외를 던지면 Spring AMQP 기본 설정(`default-requeue-rejected: true`)에 따라 메시지가 큐 맨 앞으로 돌아가 **곧바로 다시 전달**됩니다. 알림 서버가 계속 실패하면 같은 메시지를 끝없이 처리하면서 뒤의 메시지까지 막습니다.
+
+### 개선 2: 재시도 후 DLQ
+
+```yaml
+spring:
+  rabbitmq:
+    listener:
+      simple:
+        default-requeue-rejected: false
+        retry:
+          enabled: true
+          max-attempts: 3
+          initial-interval: 1s
+          multiplier: 2
+```
+
+```java
+QueueBuilder.durable(PAYMENT_APPROVED_QUEUE)
+		.deadLetterExchange(NOTIFICATION_DEAD_LETTER_EXCHANGE)
+		.deadLetterRoutingKey(PAYMENT_APPROVED_ROUTING_KEY)
+		.build();
+```
+
+- 일시적인 장애일 수 있어 같은 Consumer 안에서 1초, 2초 간격으로 총 3번 시도합니다.
+- 3번 모두 실패하면 requeue하지 않고 거절해, 큐에 설정한 Dead Letter Exchange를 거쳐 `notification.payment-approved.dlq`로 옮깁니다. 형식이 잘못된 메시지처럼 다시 해도 소용없는 메시지도 원본 큐를 막지 않고 DLQ에 모입니다.
+- DLQ의 메시지는 원인을 고친 뒤 Shovel 플러그인(관리 화면의 Move messages)으로 원래 큐에 다시 넣으면 처리됩니다. 실패할 때 처리 기록도 롤백됐기 때문에 다시 넣어도 중복 방지에 걸리지 않습니다.
+
+알림 발송이 항상 실패하게 만들어 확인했습니다.
+
+```
+WARN  [ationConsumer-2] RejectAndDontRequeueRecoverer : Retries exhausted for message ...
+[발송 실패] 시도 3회, DLQ 1건, 원본 큐 대기 0건, 처리 기록 0건
+```
+
+남은 점: 재시도하는 동안 Consumer 스레드가 기다리고, DLQ에 쌓인 메시지를 알려주는 장치가 아직 없습니다. DLQ 메시지 수를 메트릭으로 수집해 알림을 걸어야 운영에서 놓치지 않습니다.
+
+### 트랜잭션 롤백, 커밋 직후 발행 실패
+
+| 상황                 | 문제                                             | 현재 구조                                                 |
+|--------------------|------------------------------------------------|-------------------------------------------------------|
+| 트랜잭션 안에서 발행했는데 롤백됨 | 결제는 확정되지 않았는데 완료 알림이 나감 (유령 메시지)               | `AFTER_COMMIT`에서 발행해 커밋된 경우에만 발행                      |
+| 커밋은 됐는데 발행 실패      | 결제는 끝났는데 메시지가 없어 알림이 영영 안 나감. 다시 보낼 근거도 DB에 없음 | **남아 있는 문제.** 로그(`AsyncUncaughtExceptionHandler`)만 남음 |
+| 커밋 후 발행 전에 서버 종료   | 실행기 큐에 있던 발행 작업이 메모리와 함께 사라짐                   | 종료 시 최대 30초 기다리지만, 강제 종료면 사라짐                         |
+
+DB 커밋과 메시지 발행은 서로 다른 시스템이라 하나의 트랜잭션으로 묶을 수 없습니다. 어느 순서로 하든 한쪽만 성공하는 순간이 생깁니다.
+
+### Transactional Outbox로 개선한다면 (이번에는 적용하지 않음)
+
+1. `completeApproval` 트랜잭션 안에서 `outbox` 테이블에 발행할 메시지를 함께 저장합니다. 결제 확정과 메시지 기록이 같이 커밋되거나 같이 롤백됩니다.
+2. 기존 결제 복구 스케줄러처럼 별도 스케줄러가 PENDING 행을 주기적으로 읽어 발행하고, publisher confirm으로 브로커가 받은 것을 확인한 뒤 SENT로 바꿉니다.
+3. 발행 후 SENT로 바꾸기 전에 죽으면 같은 메시지를 다시 발행하지만, Consumer에 중복 처리 방지가 있어 알림은 한 번만 나갑니다.
+
+이렇게 하면 "커밋됐는데 메시지가 없는" 경우가 사라집니다. 대가로 outbox 테이블 정리, 폴링 주기만큼의 지연, 서버가 여러 대일 때 같은 행을 동시에 발행하지 않도록 하는 처리(`SELECT ... FOR UPDATE SKIP LOCKED` 등)가 필요합니다. 이번 미션에서는 중복 처리 방지와 재시도·DLQ까지 적용하고, Outbox는 분석으로 남겼습니다.
+
+</details>
+
+</details>

@@ -33,6 +33,16 @@ jobs:
           --health-timeout 5s
           --health-retries 20
           --health-start-period 30s
+      rabbitmq:
+        image: rabbitmq:4.1-alpine
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
+          --health-start-period 30s
     env:
       TZ: Asia/Seoul
       DB_USERNAME: cgv_test
@@ -60,4 +70,4 @@ jobs:
       - name: Docker Compose 설정 검증
         run: |
           docker compose --env-file .env.deploy.example config --quiet
-          docker compose --env-file .env.deploy.example config --services | sort | paste -sd, - | grep -qx 'alloy,app,db'
+          docker compose --env-file .env.deploy.example config --services | sort | paste -sd, - | grep -qx 'alloy,app,db,rabbitmq'

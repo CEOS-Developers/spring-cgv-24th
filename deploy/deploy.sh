@@ -19,8 +19,8 @@ echo "[deploy] 배포 이미지: $image (직전 성공 이미지: ${previous:-�
 docker compose config --quiet
 docker compose pull --quiet app
 
-echo "[deploy] MySQL 준비 확인"
-docker compose up -d --wait --wait-timeout 180 db
+echo "[deploy] MySQL·RabbitMQ 준비 확인"
+docker compose up -d --wait --wait-timeout 180 db rabbitmq
 
 echo "[deploy] app 컨테이너 교체 및 헬스체크 대기"
 if ! docker compose up -d --wait --wait-timeout 180 --no-deps app; then

@@ -22,6 +22,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -52,6 +53,8 @@ class PaymentServiceTest {
 	private ReservationService reservationService;
 	@Mock
 	private OrderService orderService;
+	@Mock
+	private ApplicationEventPublisher eventPublisher;
 
 	private Clock clock;
 	private PaymentService paymentService;
@@ -59,7 +62,8 @@ class PaymentServiceTest {
 	@BeforeEach
 	void setUp() {
 		clock = Clock.fixed(NOW, ZoneId.of("Asia/Seoul"));
-		paymentService = new PaymentService(paymentRepository, paymentCancelRepository, orderService, reservationService, clock);
+		paymentService = new PaymentService(paymentRepository, paymentCancelRepository, orderService, reservationService, clock,
+				eventPublisher);
 	}
 
 	private Payment readyPayment() {

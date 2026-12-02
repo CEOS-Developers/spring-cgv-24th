@@ -6,6 +6,12 @@ spring:
     hikari:
       maximum-pool-size: 30
 
+  # 테스트 컨텍스트가 여러 개 캐시되면 같은 큐를 서로 소비하므로, Consumer가 필요한 테스트만 직접 시작한다
+  rabbitmq:
+    listener:
+      simple:
+        auto-startup: false
+
   jpa:
     hibernate:
       ddl-auto: create-drop
@@ -27,3 +33,6 @@ toss:
 
 scheduling:
   enabled: false
+
+notification:
+  latency: 0s
