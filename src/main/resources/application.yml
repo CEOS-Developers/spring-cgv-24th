@@ -28,6 +28,9 @@ cgv:
     cleanup-batch-size: 100
     cleanup-delay-ms: 60000
   notification:
+    # async: 커밋 후 알림 전용 스레드 풀에서 바로 발송(기본값, 브로커 불필요). rabbitmq: outbox와 RabbitMQ를 거쳐 발송.
+    # 속성이 없어도 async로 동작하며, rabbitmq는 rabbitmq 프로필(application-rabbitmq.yml)에서 켠다.
+    delivery: async
     # 외부 알림 API의 응답 지연을 Thread.sleep으로 흉내 낸다.
     simulated-delay: 2s
     async:
@@ -43,3 +46,10 @@ cgv:
       secret-key: ${TOSS_SECRET_KEY:}
       connect-timeout: 3s
       read-timeout: 10s
+
+management:
+  health:
+    rabbit:
+      # spring-boot-starter-amqp 가 classpath 에 있어도 async 모드와 배포 환경은 브로커가 없다.
+      # 헬스 체크가 브로커에 연결을 시도해 DOWN 이 되지 않도록 기본은 끈다. rabbitmq 프로필에서 켠다.
+      enabled: false
