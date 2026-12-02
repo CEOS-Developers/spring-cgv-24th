@@ -45,6 +45,8 @@ class ReservationNotificationAsyncListenerIntegrationTest extends NotificationTi
         assertThat(timing.notificationCompletedMs()).isGreaterThanOrEqualTo(SIMULATED_DELAY.toMillis());
         assertThat(timing.sendThread()).startsWith("notification-");
         verify(sender).send(any());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM notification_outbox", Integer.class))
+                .as("async 모드는 outbox 를 쓰지 않는다").isZero();
     }
 
     @Test

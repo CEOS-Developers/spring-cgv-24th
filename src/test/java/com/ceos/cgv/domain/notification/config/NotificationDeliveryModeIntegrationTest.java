@@ -1,13 +1,18 @@
 package com.ceos.cgv.domain.notification.config;
 
+import com.ceos.cgv.domain.notification.delivery.NotificationDeliveryService;
 import com.ceos.cgv.domain.notification.listener.ReservationNotificationAsyncListener;
 import com.ceos.cgv.domain.notification.messaging.NotificationTopology;
 import com.ceos.cgv.domain.notification.messaging.ReservationNotificationConsumer;
 import com.ceos.cgv.domain.notification.messaging.ReservationNotificationPublisher;
+import com.ceos.cgv.domain.notification.outbox.NotificationOutboxWriter;
+import com.ceos.cgv.domain.notification.outbox.relay.NotificationOutboxRelay;
+import com.ceos.cgv.domain.notification.outbox.relay.NotificationOutboxRelayScheduler;
 import com.ceos.cgv.support.DatabaseIntegrationTest;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
 import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
+import org.springframework.amqp.rabbit.retry.MessageRecoverer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.health.contributor.HealthContributor;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -34,6 +39,11 @@ class NotificationDeliveryModeIntegrationTest extends DatabaseIntegrationTest {
         assertThat(context.getBeanNamesForType(ReservationNotificationConsumer.class)).isEmpty();
         assertThat(context.getBeanNamesForType(ReservationNotificationPublisher.class)).isEmpty();
         assertThat(context.getBeanNamesForType(NotificationTopology.class)).isEmpty();
+        assertThat(context.getBeanNamesForType(NotificationOutboxWriter.class)).isEmpty();
+        assertThat(context.getBeanNamesForType(NotificationOutboxRelay.class)).isEmpty();
+        assertThat(context.getBeanNamesForType(NotificationOutboxRelayScheduler.class)).isEmpty();
+        assertThat(context.getBeanNamesForType(NotificationDeliveryService.class)).isEmpty();
+        assertThat(context.getBeanNamesForType(MessageRecoverer.class)).isEmpty();
     }
 
     @Test
