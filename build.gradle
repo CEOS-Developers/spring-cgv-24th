@@ -59,6 +59,9 @@ dependencies {
     //  프로메테우스 형식으로 지표 제공
     runtimeOnly 'io.micrometer:micrometer-registry-prometheus'
 
+    // RabbitMQ
+    implementation 'org.springframework.boot:spring-boot-starter-amqp'
+
 }
 
 tasks.named('test') {
