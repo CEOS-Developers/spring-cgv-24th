@@ -36,6 +36,8 @@ spring:
     port: 5672
     username: cgv
     password: ${RABBITMQ_PASSWORD:cgv-local}
+    # 기본 60초. 브로커가 죽으면 연결 시도마다 이만큼 매달려, 그동안 알림 풀 스레드가 발행을 기다린다.
+    connection-timeout: 3s
     publisher-confirm-type: simple
     publisher-returns: true
     template:

@@ -67,10 +67,15 @@ public class RabbitConfig {
     }
 
     // 브로커가 받았지만 묶인 큐가 없어 버린 메시지는 confirm으로는 성공처럼 보인다. 되돌아온 메시지를 로그로 남긴다.
+    // 발행은 소비자와 다른 연결을 쓴다. 같은 연결 팩토리를 쓰면 브로커가 죽었을 때 소비자의 재연결 시도가
+    // 연결 생성 잠금을 쥐고 있어, 발행이 그 시도가 끝날 때까지 기다린다(실측 약 60초).
     @Bean
-    public RabbitTemplateCustomizer returnedMessageLogger() {
-        return template -> template.setReturnsCallback(returned -> log.error(
-                "[Messaging] 라우팅 실패로 반송 exchange={} routingKey={} reply={}",
-                returned.getExchange(), returned.getRoutingKey(), returned.getReplyText()));
+    public RabbitTemplateCustomizer notificationTemplateCustomizer() {
+        return template -> {
+            template.setUsePublisherConnection(true);
+            template.setReturnsCallback(returned -> log.error(
+                    "[Messaging] 라우팅 실패로 반송 exchange={} routingKey={} reply={}",
+                    returned.getExchange(), returned.getRoutingKey(), returned.getReplyText()));
+        };
     }
 }
