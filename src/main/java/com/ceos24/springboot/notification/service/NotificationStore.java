@@ -1,8 +1,9 @@
 package com.ceos24.springboot.notification.service;
 
+import com.ceos24.springboot.notification.domain.PaymentNotification;
+import com.ceos24.springboot.notification.repository.PaymentNotificationRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Profile;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -12,19 +13,15 @@ import org.springframework.transaction.annotation.Transactional;
 @RequiredArgsConstructor
 public class NotificationStore {
 
-    private final JdbcTemplate jdbcTemplate;
+    private final PaymentNotificationRepository notificationRepository;
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void save(Long paymentId) {
-        jdbcTemplate.update("""
-                INSERT INTO payment_notification
-                    (payment_id, message, created_at)
-                VALUES (?, ?, NOW(6))
-                ON DUPLICATE KEY UPDATE
-                    payment_id = payment_id
-                """,
-                paymentId,
-                "결제가 완료되었습니다."
-        );
+
+        PaymentNotification notification =
+                new PaymentNotification(paymentId, "결제가 완료되었습니다."
+                );
+
+        notificationRepository.save(notification);
     }
 }
