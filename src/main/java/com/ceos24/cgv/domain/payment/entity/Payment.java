@@ -90,8 +90,12 @@ public class Payment {
 	}
 
 	public boolean isOwnedBy(Long userId) {
+		return getOwnerId().equals(userId);
+	}
+
+	public Long getOwnerId() {
 		User owner = (order != null) ? order.getUser() : reservation.getUser();
-		return owner.getId().equals(userId);
+		return owner.getId();
 	}
 
 	public boolean isApproved() {

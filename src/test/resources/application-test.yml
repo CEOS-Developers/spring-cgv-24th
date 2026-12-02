@@ -27,3 +27,6 @@ toss:
 
 scheduling:
   enabled: false
+
+notification:
+  latency: 0s
