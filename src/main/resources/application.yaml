@@ -26,6 +26,32 @@ spring:
     defer-datasource-initialization: true
   # 영화 목록(예매율 순)은 요청마다 예매 좌석 전체를 집계한다. 서버가 한 대라 로컬 캐시로 충분하다.
   # 1분 동안은 순위·예매 수가 늦을 수 있다. 좌석 판단에 쓰는 값이 아니라 허용한다. recordStats는 적중률 지표용.
+  # 로컬 RabbitMQ(docker compose). 비밀번호는 로컬 전용 기본값이고 바꾸려면 .env에 RABBITMQ_PASSWORD를 둔다.
+  # confirm(simple): 발행자가 브로커의 수신 확인을 기다린다. returns + mandatory: 묶인 큐가 없어 버려질 메시지를 돌려받는다.
+  # observation: 메시지 헤더로 traceId를 넘겨 결제 요청과 소비자 로그를 잇는다.
+  # 소비 재시도: 처음 1번 + 재시도 2번(1초, 2초 뒤). 그래도 실패하면 다시 큐에 넣지 않고 DLQ로 보낸다.
+  # prefetch 1: 기본 250이면 소비자 하나가 쌓인 메시지를 다 가져가 2초씩 차례로 보내고, 나머지 소비자는 논다.
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: 5672
+    username: cgv
+    password: ${RABBITMQ_PASSWORD:cgv-local}
+    publisher-confirm-type: simple
+    publisher-returns: true
+    template:
+      mandatory: true
+      observation-enabled: true
+    listener:
+      simple:
+        observation-enabled: true
+        concurrency: 2
+        prefetch: 1
+        default-requeue-rejected: false
+        retry:
+          enabled: true
+          max-retries: 2
+          initial-interval: 1s
+          multiplier: 2
   cache:
     type: caffeine
     cache-names: movies
@@ -61,8 +87,10 @@ toss-payments:
   secret-key: ${TOSS_SECRET_KEY}
 
 # 예매 확정 티켓 알림. 외부 알림 API가 없어 delay만큼 멈춰 느린 응답을 흉내 낸다.
-# 알림은 기다리는 시간이 대부분이라 적은 스레드로 충분하다. 큐가 차면 버린다(AsyncConfig).
+# transport: rabbitmq면 알림 풀은 브로커에 발행만 하고 소비자가 보낸다. direct면 알림 풀이 바로 보낸다(브로커 없는 운영).
+# 알림 풀은 발행·발송 모두 기다리는 시간이 대부분이라 적은 스레드로 충분하다. 큐가 차면 버린다(AsyncConfig).
 notification:
+  transport: rabbitmq
   delay: 2s
   core-pool-size: 2
   max-pool-size: 4
@@ -132,6 +160,14 @@ management:
     web:
       exposure:
         include: health
+  # 운영에는 브로커가 없다. 켜 두면 헬스 체크가 DOWN이 되어 배포 스크립트가 실패로 본다.
+  health:
+    rabbit:
+      enabled: false
+
+# 운영 EC2(1GB)에는 메모리·크레딧 때문에 브로커를 두지 않는다. 알림 풀에서 바로 보낸다.
+notification:
+  transport: direct
 ---
 # 로컬 k6 부하 테스트(loadtest/docker-compose.loadtest.yml). 시드는 부팅마다 다시 넣는다(ddl-auto: create).
 # SQL·바인딩 로그를 끄지 않으면 로그 쓰기가 병목처럼 보여 측정이 왜곡된다. 운영과 같은 레벨로 둔다.

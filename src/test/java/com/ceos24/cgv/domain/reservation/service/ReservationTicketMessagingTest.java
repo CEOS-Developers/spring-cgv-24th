@@ -1,0 +1,191 @@
+package com.ceos24.cgv.domain.reservation.service;
+
+import com.ceos24.cgv.domain.branch.entity.Branch;
+import com.ceos24.cgv.domain.branch.entity.Theater;
+import com.ceos24.cgv.domain.branch.entity.TheaterType;
+import com.ceos24.cgv.domain.movie.entity.Movie;
+import com.ceos24.cgv.domain.payment.dto.PaymentConfirmRequest;
+import com.ceos24.cgv.domain.payment.dto.PaymentOrderResponse;
+import com.ceos24.cgv.domain.reservation.dto.ReservationResponse;
+import com.ceos24.cgv.domain.reservation.dto.ReservationTicketConsumerStatus;
+import com.ceos24.cgv.domain.reservation.entity.AudienceType;
+import com.ceos24.cgv.domain.reservation.entity.Reservation;
+import com.ceos24.cgv.domain.reservation.entity.ReservationStatus;
+import com.ceos24.cgv.domain.screening.entity.Screening;
+import com.ceos24.cgv.domain.user.entity.User;
+import com.ceos24.cgv.global.client.NotificationClient;
+import com.ceos24.cgv.global.client.TossConfirmResult.Approved;
+import com.ceos24.cgv.global.client.TossPaymentsClient;
+import com.ceos24.cgv.global.config.RabbitConfig;
+import com.ceos24.cgv.support.RabbitMqContainerConfig;
+import com.ceos24.cgv.support.TestFixtures;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.amqp.core.AmqpAdmin;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+
+// 발행 → 큐 → 소비 → ack, 소비자를 멈춘 동안 쌓인 메시지, 재시도 후 DLQ를 실제 RabbitMQ에서 본다.
+// 커밋 뒤에 발행되므로 @Transactional 테스트를 쓰지 않는다. DB는 H2로 충분하다(잠금을 보지 않는다).
+@SpringBootTest(properties = "notification.transport=rabbitmq")
+@Import(RabbitMqContainerConfig.class)
+class ReservationTicketMessagingTest {
+
+    @Autowired ReservationService reservationService;
+    @Autowired ReservationPaymentService reservationPaymentService;
+    @Autowired ReservationTicketConsumerAdminService consumerAdminService;
+    @Autowired AmqpAdmin amqpAdmin;
+    @Autowired TransactionTemplate transactionTemplate;
+    @MockitoBean TossPaymentsClient tossPaymentsClient;
+    @MockitoSpyBean NotificationClient notificationClient;
+
+    @PersistenceContext EntityManager em;
+
+    private Long screeningId;
+    private Long ownerId;
+
+    @BeforeEach
+    void setUp() {
+        transactionTemplate.executeWithoutResult(status -> {
+            Branch branch = TestFixtures.branch("메시징지점");
+            em.persist(branch);
+            Theater theater = TestFixtures.theater(branch, TheaterType.STANDARD, "1관");
+            em.persist(theater);
+            Movie movie = TestFixtures.movie("메시징영화");
+            em.persist(movie);
+            Screening screening = TestFixtures.screening(theater, movie, LocalDateTime.now().plusDays(1), 14000);
+            em.persist(screening);
+            User owner = TestFixtures.user("mqowner");
+            em.persist(owner);
+
+            screeningId = screening.getId();
+            ownerId = owner.getId();
+        });
+        given(tossPaymentsClient.confirm(anyString(), anyString(), anyInt())).willAnswer(inv ->
+                new Approved(TestFixtures.approvedToss(inv.getArgument(0), inv.getArgument(1),
+                        inv.<Integer>getArgument(2), OffsetDateTime.now())));
+    }
+
+    @AfterEach
+    void tearDown() {
+        consumerAdminService.start();
+        amqpAdmin.purgeQueue(RabbitConfig.RESERVATION_TICKET_QUEUE, false);
+        amqpAdmin.purgeQueue(RabbitConfig.RESERVATION_TICKET_DLQ, false);
+        transactionTemplate.executeWithoutResult(status -> {
+            em.createQuery("delete from Payment").executeUpdate();
+            em.createQuery("delete from ReservationSeat").executeUpdate();
+            em.createQuery("delete from Reservation").executeUpdate();
+            em.createQuery("delete from Screening").executeUpdate();
+            em.createQuery("delete from Theater").executeUpdate();
+            em.createQuery("delete from Branch").executeUpdate();
+            em.createQuery("delete from Movie").executeUpdate();
+            em.createQuery("delete from User").executeUpdate();
+        });
+    }
+
+    @Test
+    void 확정된_예매는_메시지로_발행되고_소비자_스레드가_알림을_보낸다() {
+        List<String> consumerThreads = new CopyOnWriteArrayList<>();
+        doAnswer(inv -> {
+            consumerThreads.add(Thread.currentThread().getName());
+            return inv.callRealMethod();
+        }).when(notificationClient).send(anyLong(), anyString());
+
+        ReservationResponse response = confirm(hold(1));
+
+        assertThat(response.status()).isEqualTo(ReservationStatus.RESERVED);
+        verify(notificationClient, timeout(5_000)).send(eq(ownerId), anyString());
+        assertThat(consumerThreads).allMatch(name -> name.startsWith(ReservationTicketConsumer.LISTENER_ID));
+        await(() -> consumerAdminService.status().readyMessages() == 0);
+    }
+
+    @Test
+    void 소비자를_멈춘_동안_발행된_메시지는_큐에_남았다가_재시작하면_모두_처리된다() {
+        consumerAdminService.stop();
+
+        for (int col = 1; col <= 3; col++) {
+            assertThat(confirm(hold(col)).status()).isEqualTo(ReservationStatus.RESERVED);
+        }
+
+        // 결제는 소비자와 무관하게 확정되고, 알림은 브로커에 남아 기다린다
+        await(() -> consumerAdminService.status().readyMessages() == 3);
+        verify(notificationClient, never()).send(anyLong(), anyString());
+
+        ReservationTicketConsumerStatus restarted = consumerAdminService.start();
+
+        assertThat(restarted.running()).isTrue();
+        verify(notificationClient, timeout(10_000).times(3)).send(eq(ownerId), anyString());
+        await(() -> consumerAdminService.status().readyMessages() == 0);
+    }
+
+    @Test
+    void 알림이_계속_실패하면_재시도_후_DLQ로_옮겨지고_결제_확정은_그대로다() {
+        doThrow(new RuntimeException("알림 API 장애")).when(notificationClient).send(anyLong(), anyString());
+
+        ReservationResponse response = confirm(hold(1));
+
+        assertThat(response.status()).isEqualTo(ReservationStatus.RESERVED);
+        // 처음 1번 + 재시도 2번
+        verify(notificationClient, timeout(10_000).times(3)).send(anyLong(), anyString());
+        await(() -> consumerAdminService.status().deadLetterMessages() == 1);
+        assertThat(consumerAdminService.status().readyMessages()).isZero();
+    }
+
+    private ReservationResponse confirm(Long reservationId) {
+        PaymentOrderResponse order = reservationService.createPaymentOrder(reservationId, ownerId);
+        return reservationPaymentService.confirm(reservationId, ownerId,
+                new PaymentConfirmRequest("tgen_" + order.orderId(), order.orderId(), order.amount()));
+    }
+
+    private Long hold(int col) {
+        return transactionTemplate.execute(status -> {
+            Reservation reservation = TestFixtures.hold(
+                    em.find(User.class, ownerId), em.find(Screening.class, screeningId), LocalDateTime.now());
+            reservation.addSeat(1, col, AudienceType.ADULT);
+            em.persist(reservation);
+            return reservation.getId();
+        });
+    }
+
+    private static void await(BooleanSupplier condition) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("10초 안에 조건이 맞지 않았다");
+            }
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        }
+    }
+}
