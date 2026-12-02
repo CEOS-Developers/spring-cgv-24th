@@ -32,7 +32,28 @@ class ReservationNotificationAsyncListenerIntegrationTest extends NotificationTi
     @Autowired ThreadPoolTaskExecutor notificationTaskExecutor;
 
     @Test
-    void 결제_응답은_알림_발송을_기다리지_않고_알림은_전용_스레드에서_이어서_끝난다() throws Exception {
+    void 알림_발송이_끝나지_않아도_결제_응답은_먼저_돌아온다() throws Exception {
+        PaymentOrderResponse order = order(1, 2);
+        BlockedSend blocked = blockSender();
+        try {
+            PaymentOperationResponse response = approve(order);
+
+            // 발송은 래치에 막혀 있어 테스트가 풀어 주기 전에는 끝날 수 없다. 응답이 발송을 기다렸다면 대기 시간이 끝나서야 돌아왔을 것이다.
+            assertThat(blocked.wasReleasedByTimeout()).as("응답이 막힌 발송을 기다렸다").isFalse();
+            assertThat(blocked.isFinished()).isFalse();
+            assertThat(response.status()).isEqualTo(PaymentOperationStatus.SUCCEEDED);
+            assertThat(reservationStatus(order)).isEqualTo("RESERVED");
+            assertThat(blocked.awaitEntered(Duration.ofSeconds(5))).as("발송은 전용 스레드에서 따로 시작되어 막혀 있다").isTrue();
+            assertThat(blocked.isFinished()).isFalse();
+        } finally {
+            blocked.release();
+        }
+        assertThat(blocked.awaitFinished(Duration.ofSeconds(5))).isTrue();
+    }
+
+    /** 응답 시간과 알림 완료 시간을 재서 출력한다. 시간의 상한은 단언하지 않는다. 응답이 먼저 돌아오는지는 위 테스트가 래치로 확인한다. */
+    @Test
+    void 알림은_전용_스레드에서_발송_지연만큼_걸려_끝나고_응답_시간과_함께_출력한다() throws Exception {
         PaymentOrderResponse order = order(1, 2);
 
         NotificationTiming timing = approveAndMeasure(order);
@@ -40,8 +61,6 @@ class ReservationNotificationAsyncListenerIntegrationTest extends NotificationTi
 
         assertThat(timing.response().status()).isEqualTo(PaymentOperationStatus.SUCCEEDED);
         assertThat(reservationStatus(order)).isEqualTo("RESERVED");
-        assertThat(timing.sentBeforeReturn()).as("응답이 돌아온 시점에 알림은 아직 끝나지 않았다").isFalse();
-        assertThat(timing.responseMs()).isLessThan(SIMULATED_DELAY.toMillis());
         assertThat(timing.notificationCompletedMs()).isGreaterThanOrEqualTo(SIMULATED_DELAY.toMillis());
         assertThat(timing.sendThread()).startsWith("notification-");
         verify(sender).send(any());

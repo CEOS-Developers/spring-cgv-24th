@@ -108,9 +108,12 @@ class NotificationReliabilityRabbitIntegrationTest extends RabbitmqBrokerFixture
 
             assertThat(sendAttempts()).isEqualTo(3);
             assertThat(attempts.eventsNamed("notification_delivery_failed")).hasSize(3);
-            assertThat(deadLetters.eventsNamed("notification_dead_lettered")).hasSize(1);
-            assertThat(keyValue(deadLetters.eventsNamed("notification_dead_lettered").getFirst(), "eventId"))
-                    .isEqualTo(message.eventId());
+            // 복구기는 confirm 을 받은 뒤에 로그를 남기므로 DLQ 에 메시지가 보이는 시점에 로그가 아직 없을 수 있다.
+            Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                assertThat(deadLetters.eventsNamed("notification_dead_lettered")).hasSize(1);
+                assertThat(keyValue(deadLetters.eventsNamed("notification_dead_lettered").getFirst(), "eventId"))
+                        .isEqualTo(message.eventId());
+            });
             assertThat(deliveryRows(message)).isZero();
             assertThat(readyMessages(NotificationTopology.RESERVATION_CONFIRMED_QUEUE)).isZero();
 
@@ -118,6 +121,32 @@ class NotificationReliabilityRabbitIntegrationTest extends RabbitmqBrokerFixture
                     sendAttempts(), dlqMessages, deliveryRows(message),
                     dead.getMessageProperties().getHeaders().get(RepublishMessageRecoverer.X_EXCEPTION_MESSAGE),
                     elapsedMs);
+        }
+    }
+
+    @Test
+    void 발송_뒤_이력_저장이_실패해도_재발송이나_dead_letter_없이_한_번만_발송하고_ack_한다() {
+        // 이 예매 번호의 이력 INSERT 만 DB 가 거절하게 한다. 이력 확인 질의와 발송은 정상이라 "발송했지만 기록하지 못함"이 된다.
+        jdbc.execute("ALTER TABLE notification_delivery ADD CONSTRAINT ck_test_reject_reservation CHECK (reservation_id <> 41)");
+        ReservationNotificationMessage message = message();
+        try (LogEventCapture logs = LogEventCapture.of(NotificationDeliveryService.class)) {
+            publisher.publish(message);
+
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(
+                    () -> assertThat(logs.eventsNamed("notification_sent_unrecorded")).hasSize(1));
+            // 재전달이나 재시도가 있다면 이 시간 안에 발송이 더 일어난다.
+            Awaitility.await().during(Duration.ofSeconds(3)).atMost(Duration.ofSeconds(8))
+                    .untilAsserted(() -> assertThat(sendAttempts()).isEqualTo(1));
+            Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(
+                    () -> assertThat(readyMessages(NotificationTopology.RESERVATION_CONFIRMED_QUEUE)).isZero());
+            assertThat(readyMessages(NotificationTopology.DEAD_LETTER_QUEUE)).isZero();
+            assertThat(deliveryRows(message)).isZero();
+            assertThat(logs.eventsNamed("notification_delivery_failed")).isEmpty();
+            System.out.printf("[sent-unrecorded] sendAttempts=%d deliveryRows=%d dlqMessages=%d queuedMessages=%d%n",
+                    sendAttempts(), deliveryRows(message), readyMessages(NotificationTopology.DEAD_LETTER_QUEUE),
+                    readyMessages(NotificationTopology.RESERVATION_CONFIRMED_QUEUE));
+        } finally {
+            jdbc.execute("ALTER TABLE notification_delivery DROP CONSTRAINT ck_test_reject_reservation");
         }
     }
 

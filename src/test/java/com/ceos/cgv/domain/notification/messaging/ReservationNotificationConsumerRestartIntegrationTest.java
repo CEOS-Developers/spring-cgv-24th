@@ -39,13 +39,19 @@ class ReservationNotificationConsumerRestartIntegrationTest extends RabbitmqBrok
 
         long restartedNanos = System.nanoTime();
         container.start();
-        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(sendAttempts()).isEqualTo(3));
-        long restartToCompletedMs = Duration.ofNanos(System.nanoTime() - restartedNanos).toMillis();
+        // 발송에 들어갔다는 호출 횟수가 아니라 처리 이력이 커밋된 행 수를 기다린다. 컨슈머는 이력을 저장한 뒤에 ack 한다.
+        Awaitility.await().atMost(Duration.ofSeconds(15)).pollInterval(Duration.ofMillis(10))
+                .until(() -> historyRows() == 3);
+        long restartToHistoryCommittedMs = Duration.ofNanos(System.nanoTime() - restartedNanos).toMillis();
+        int historyRows = historyRows();
+        long processedAfterRestart = sendAttempts();
         Awaitility.await().atMost(Duration.ofSeconds(5))
                 .untilAsserted(() -> assertThat(readyMessages(NotificationTopology.RESERVATION_CONFIRMED_QUEUE)).isZero());
 
-        System.out.printf("[consumer-restart] queuedWhileStopped=%d processedAfterRestart=%d restartToCompletedMs=%d%n",
-                queuedWhileStopped, sendAttempts(), restartToCompletedMs);
+        System.out.printf("[consumer-restart] queuedWhileStopped=%d processedAfterRestart=%d historyRows=%d restartToHistoryCommittedMs=%d%n",
+                queuedWhileStopped, processedAfterRestart, historyRows, restartToHistoryCommittedMs);
+        assertThat(processedAfterRestart).isEqualTo(3);
+        assertThat(historyRows).isEqualTo(3);
         assertThat(queuedWhileStopped).isEqualTo(3);
     }
 

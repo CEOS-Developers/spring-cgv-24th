@@ -1,11 +1,12 @@
 package com.ceos.cgv.domain.notification.listener;
 
+import com.ceos.cgv.domain.notification.config.ConditionalOnNotificationDelivery;
 import com.ceos.cgv.domain.notification.config.NotificationAsyncConfig;
+import com.ceos.cgv.domain.notification.config.NotificationDeliveryMode;
 import com.ceos.cgv.domain.notification.sender.NotificationSender;
 import com.ceos.cgv.domain.notification.sender.ReservationConfirmedNotification;
 import com.ceos.cgv.domain.reservation.event.ReservationConfirmedEvent;
 import lombok.RequiredArgsConstructor;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
@@ -18,7 +19,7 @@ import org.springframework.transaction.event.TransactionalEventListener;
  * cgv.notification.delivery 가 async 이거나 없을 때만 등록한다. rabbitmq 모드에서는 이 리스너가 없어야 알림이 이중으로 가지 않는다.
  */
 @Component
-@ConditionalOnProperty(prefix = "cgv.notification", name = "delivery", havingValue = "async", matchIfMissing = true)
+@ConditionalOnNotificationDelivery(NotificationDeliveryMode.ASYNC)
 @RequiredArgsConstructor
 public class ReservationNotificationAsyncListener {
     private final NotificationSender sender;

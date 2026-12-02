@@ -19,8 +19,14 @@ import java.time.Clock;
  * 그래서 "발송은 했는데 이력을 저장하기 전에" 서버가 멈추면 메시지가 다시 전달되어 한 번 더 발송될 수 있다(at-least-once).
  * 중복 발송을 완전히 막으려면 상대 API 의 멱등 키나 발송 상태 조회가 필요하며 이 과제의 시뮬레이션에는 없다.
  *
+ * 발송이 성공한 뒤의 이력 저장 실패는 예외로 올리지 않는다. 예외를 올리면 컨슈머의 재시도가 같은 메시지를 다시 발송하고,
+ * 재시도를 다 쓰면 이미 나간 알림이 dead letter 로 간다. 저장 실패는 결과와 로그로만 남기고 메시지는 ack 한다.
+ * - 유니크 제약 위반이고 같은 eventId 의 이력이 실제로 있으면 다른 곳이 먼저 기록한 것이다(SENT_HISTORY_CONFLICT).
+ * - 그 밖의 모든 실패는 "발송했지만 기록하지 못함"이다(SENT_UNRECORDED). DB 가 내려가 커넥션을 못 얻는 경우는
+ *   DataAccessException 이 아니라 트랜잭션 예외로 나타나므로 RuntimeException 전체를 이 경우로 본다.
+ *
  * 컨슈머가 하나뿐이라 이력 확인과 저장 사이에 같은 이벤트가 끼어들지 않는다. 그래도 컨슈머를 늘렸을 때를 대비해
- * 유니크 제약 위반은 "다른 곳이 먼저 처리했다"는 뜻으로 보고 오류 없이 건너뛴다.
+ * 유니크 제약 위반을 위와 같이 구분한다.
  */
 @Slf4j
 @Service
@@ -34,7 +40,7 @@ public class NotificationDeliveryService {
     public DeliveryOutcome deliver(ReservationNotificationMessage message) {
         if (repository.existsByEventId(message.eventId())) {
             logDuplicate(message, "history_exists");
-            return DeliveryOutcome.DUPLICATE_SKIPPED;
+            return DeliveryOutcome.SKIPPED_DUPLICATE;
         }
         try {
             sender.send(new ReservationConfirmedNotification(
@@ -50,14 +56,54 @@ public class NotificationDeliveryService {
                     .log("Notification delivery attempt failed");
             throw exception;
         }
+        return recordSent(message);
+    }
+
+    /** 발송을 마친 뒤 이력을 저장한다. 여기서는 어떤 실패도 호출자에게 올리지 않는다. */
+    private DeliveryOutcome recordSent(ReservationNotificationMessage message) {
         try {
             repository.saveAndFlush(NotificationDelivery.sent(
                     message.eventId(), message.reservationId(), clock.instant()));
+            return DeliveryOutcome.SENT;
         } catch (DataIntegrityViolationException exception) {
-            logDuplicate(message, "history_conflict_after_send");
-            return DeliveryOutcome.DUPLICATE_SKIPPED;
+            return resolveConflict(message, exception);
+        } catch (RuntimeException exception) {
+            logUnrecorded(message, "history_save_failed", exception);
+            return DeliveryOutcome.SENT_UNRECORDED;
         }
-        return DeliveryOutcome.SENT;
+    }
+
+    private DeliveryOutcome resolveConflict(ReservationNotificationMessage message,
+                                            DataIntegrityViolationException conflict) {
+        boolean recordedElsewhere;
+        try {
+            recordedElsewhere = repository.existsByEventId(message.eventId());
+        } catch (RuntimeException exception) {
+            logUnrecorded(message, "history_check_failed_after_conflict", exception);
+            return DeliveryOutcome.SENT_UNRECORDED;
+        }
+        if (recordedElsewhere) {
+            log.atWarn()
+                    .addKeyValue("event", "notification_sent_history_conflict")
+                    .addKeyValue("eventId", message.eventId())
+                    .addKeyValue("reservationId", message.reservationId())
+                    .log("Notification was sent but another consumer had already recorded the same event");
+            return DeliveryOutcome.SENT_HISTORY_CONFLICT;
+        }
+        // 유니크 제약 위반이 아닌 무결성 위반(열 길이 초과, NOT NULL 등)이다. 같은 이벤트의 이력은 없다.
+        logUnrecorded(message, "integrity_violation_without_history", conflict);
+        return DeliveryOutcome.SENT_UNRECORDED;
+    }
+
+    private static void logUnrecorded(ReservationNotificationMessage message, String reason, RuntimeException exception) {
+        // 예외 메시지에 개인정보가 섞일 수 있어 클래스 이름만 남긴다.
+        log.atError()
+                .addKeyValue("event", "notification_sent_unrecorded")
+                .addKeyValue("eventId", message.eventId())
+                .addKeyValue("reservationId", message.reservationId())
+                .addKeyValue("reason", reason)
+                .addKeyValue("exception", exception.getClass().getName())
+                .log("Notification was sent but its history could not be saved; a redelivery would send it again");
     }
 
     private static void logDuplicate(ReservationNotificationMessage message, String stage) {

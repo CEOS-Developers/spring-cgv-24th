@@ -11,7 +11,7 @@ public record NotificationProperties(Duration simulatedDelay, Async async, Notif
             throw new IllegalArgumentException("Notification settings must be configured and not negative");
         }
         // 속성이 없으면 브로커가 필요 없는 async 로 동작한다.
-        delivery = delivery == null ? NotificationDeliveryMode.ASYNC : delivery;
+        delivery = delivery == null ? NotificationDeliveryMode.DEFAULT : delivery;
     }
 
     /** 알림 전용 스레드 풀 설정. */

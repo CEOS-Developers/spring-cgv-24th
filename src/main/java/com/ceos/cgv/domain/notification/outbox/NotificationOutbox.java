@@ -53,7 +53,7 @@ public class NotificationOutbox extends BaseTimeEntity {
     @Column(nullable = false, length = 16)
     private NotificationOutboxStatus status;
 
-    /** 브로커로 발행을 시도한 횟수. 성공한 시도도 센다. */
+    /** 브로커로 발행을 시도한 횟수. 실패의 성격(브로커 불가인지 영구 실패인지)과 상관없이 성공한 시도까지 모두 센다. */
     @Column(name = "attempt_count", nullable = false)
     private int attemptCount;
 
@@ -108,7 +108,7 @@ public class NotificationOutbox extends BaseTimeEntity {
         lastError = truncate(error);
     }
 
-    /** 이번 시도까지 실패했고 더 시도하지 않는다. */
+    /** 이번 시도까지 실패했고 더 시도하지 않는다. 영구 성격의 실패가 최대 시도 횟수에 이르렀을 때 쓴다. */
     public void giveUp(String error) {
         requirePending();
         attemptCount++;

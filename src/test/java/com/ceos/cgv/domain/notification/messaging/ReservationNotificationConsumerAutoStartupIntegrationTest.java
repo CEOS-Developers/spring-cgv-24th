@@ -40,8 +40,9 @@ class ReservationNotificationConsumerAutoStartupIntegrationTest extends Rabbitmq
 
         container.start();
 
-        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(sendAttempts()).isEqualTo(2));
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM notification_delivery", Integer.class)).isEqualTo(2);
+        // 발송에 들어가는 시점이 아니라 처리 이력이 커밋되는 시점을 기다린다. 들어간 직후에 한 번 조회하면 커밋과 경합한다.
+        Awaitility.await().atMost(Duration.ofSeconds(10)).until(() -> historyRows() == 2);
+        assertThat(sendAttempts()).isEqualTo(2);
     }
 
     private static ReservationNotificationMessage message(long reservationId) {

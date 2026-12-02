@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
     event_type      ENUM ('RESERVATION_CONFIRMED') NOT NULL,
     reservation_id  BIGINT       NOT NULL,
     payload         TEXT         NOT NULL,
-    status          ENUM ('FAILED', 'PENDING', 'PUBLISHED') NOT NULL,
+    status          ENUM ('PENDING', 'PUBLISHED', 'FAILED') NOT NULL,
     attempt_count   INTEGER      NOT NULL,
     next_attempt_at DATETIME(6)  NOT NULL,
     published_at    DATETIME(6),
