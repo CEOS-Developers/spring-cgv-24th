@@ -8,6 +8,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
 import org.slf4j.event.Level;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -23,6 +24,8 @@ import org.springframework.web.bind.annotation.RestController;
 public class PaymentController {
     private final PaymentOrderService paymentOrderService;
     private final TossPaymentClient tossPaymentClient;
+
+    private final CancellationLog cancellationLog;
 
     @GetMapping("/config")
     public Config config() {
@@ -79,8 +82,12 @@ public class PaymentController {
             MDC.put("orderId", orderId);
         }
         PurchaseResponse result = paymentOrderService.cancel(user.getUserId(), orderId);
-        log.atInfo().addKeyValue("event", "payment.order.cancelled")
-                .addKeyValue("status", result.status()).log("Pending order cancellation committed");
+        try {
+            cancellationLog.write(MDC.get("requestId"), MDC.get("orderId"), result.status());
+        } catch (TaskRejectedException rejected) {
+            log.atWarn().addKeyValue("event", "payment.cancellation_log.rejected")
+                    .log("Cancellation log queue unavailable");
+        }
         return result;
     }
 
