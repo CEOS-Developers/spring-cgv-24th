@@ -1,0 +1,31 @@
+spring:
+  datasource:
+    url: jdbc:mysql://localhost:3306/cgv_async_lab?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Seoul
+
+  jpa:
+    show-sql: false
+    hibernate:
+      ddl-auto: validate
+
+  rabbitmq:
+    host: localhost
+    port: 5672
+    username: cgv
+    password: cgv-local
+    connection-timeout: 3s
+
+    listener:
+      simple:
+        auto-startup: true
+        acknowledge-mode: auto
+        concurrency: 1
+        prefetch: 1
+
+logging:
+  level:
+    org.hibernate.SQL: warn
+
+cgv:
+  notification:
+    async: true
+    messaging: true
