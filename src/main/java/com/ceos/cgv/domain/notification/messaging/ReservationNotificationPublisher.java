@@ -20,12 +20,12 @@ import java.util.concurrent.TimeoutException;
  * convertAndSend 만 호출하면 브로커가 받았는지 알 수 없고, confirm 만 보면 큐가 없어 버려진 메시지도 성공으로 보인다.
  *
  * 실패는 성격을 붙여 던진다(NotificationPublishFailure). 릴레이가 브로커 불가는 계속 다시 시도하고 영구 실패만 포기하기 위해서다.
- * - 브로커 불가: 연결 실패(AmqpException), confirm 타임아웃, 인터럽트, confirm 전에 채널이 닫힌 nack.
- * - 영구: reason 이 없는 nack(브로커가 거절), 라우팅 실패로 돌아온 메시지, 메시지 변환 실패.
+ * - 브로커 불가: 연결 실패(AmqpException), confirm 타임아웃, 인터럽트, nack.
+ * - 영구: 라우팅 실패로 돌아온 메시지, 메시지 변환 실패.
  *
- * nack 의 두 종류는 reason 으로 가른다. Spring AMQP 는 채널이 confirm 을 기다리는 중에 닫힐 때만 대기 중인 confirm 을
- * 사유 문자열이 있는 nack 으로 만들고(PublisherCallbackChannelImpl), 브로커가 보낸 basic.nack 에는 사유가 없다.
- * 연결이 끊긴 순간의 발행을 영구 실패로 세지 않기 위해서다.
+ * nack 은 모두 브로커 불가로 본다. 브로커의 basic.nack 은 큐 프로세스 내부 오류나 x-overflow=reject-publish 로 큐가 가득 찼을 때 오고,
+ * 사유가 있는 nack 은 Spring AMQP 가 confirm 을 기다리는 중에 채널이 닫혔을 때 만든다(PublisherCallbackChannelImpl).
+ * 어느 쪽이든 나중에 다시 보내면 성공할 수 있는 상황이라 포기 대상으로 세지 않는다.
  *
  * 연결 시간은 spring.rabbitmq.connection-timeout 이 정하며 confirmTimeout 의 대기 시간과 별개다.
  */
@@ -81,6 +81,6 @@ public class ReservationNotificationPublisher {
                                 ? "Channel closed before the broker confirmed the notification message"
                                 : "Broker rejected notification message",
                         message.eventId(), confirm.reason()),
-                channelClosed ? NotificationPublishFailure.BROKER_UNAVAILABLE : NotificationPublishFailure.PERMANENT);
+                NotificationPublishFailure.BROKER_UNAVAILABLE);
     }
 }

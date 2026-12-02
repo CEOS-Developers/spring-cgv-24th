@@ -47,10 +47,11 @@ class ReservationNotificationPublisherTest {
     }
 
     @Test
-    void 브로커가_거절한_nack_는_영구_실패다() {
+    void 브로커가_보낸_사유_없는_nack_도_나중에_다시_보낼_수_있는_브로커_불가다() {
+        // basic.nack 은 큐 프로세스 내부 오류나 reject-publish 로 큐가 가득 찼을 때 온다.
         broker(correlation -> correlation.getFuture().complete(new CorrelationData.Confirm(false, null)));
 
-        assertFailure(NotificationPublishFailure.PERMANENT, "Broker rejected");
+        assertFailure(NotificationPublishFailure.BROKER_UNAVAILABLE, "Broker rejected");
     }
 
     @Test

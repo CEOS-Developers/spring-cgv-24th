@@ -237,7 +237,7 @@ class NotificationOutboxRelayIntegrationTest extends BrokerlessRabbitmqModeFixtu
         assertThat(repository.findById(saved.getId()).orElseThrow().getStatus())
                 .isEqualTo(NotificationOutboxStatus.PENDING);
 
-        doThrow(new NotificationPublishException("broker rejected", NotificationPublishFailure.PERMANENT))
+        doThrow(new NotificationPublishException("not routed", NotificationPublishFailure.PERMANENT))
                 .when(publisher).publish(any());
         relay.relayPending();
 

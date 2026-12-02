@@ -9,9 +9,9 @@ import java.time.Duration;
  * outbox 릴레이 설정. relay-enabled 와 relay-delay 는 스케줄러가 어노테이션에서 직접 읽는다.
  *
  * @param batchSize        한 번에 가져올 대기 행 수
- * @param maxAttempts      영구 성격의 발행 실패(nack, 라우팅 실패, 읽을 수 없는 payload)가 이 시도 횟수에 이르면 FAILED 로 두고
+ * @param maxAttempts      영구 성격의 발행 실패(라우팅 실패, 읽을 수 없는 payload)가 이 시도 횟수에 이르면 FAILED 로 두고
  *                         더 시도하지 않는다. 시도 횟수는 브로커 불가로 실패한 시도와 성공한 시도까지 모두 센다.
- *                         브로커 불가(연결 실패, confirm 타임아웃)는 이 횟수로 포기하지 않고 maxBackoff 간격으로 계속 시도한다.
+ *                         브로커 불가(연결 실패, confirm 타임아웃, nack)는 이 횟수로 포기하지 않고 maxBackoff 간격으로 계속 시도한다.
  * @param initialBackoff   첫 실패 뒤 대기 시간. 실패할 때마다 두 배로 늘어난다
  * @param maxBackoff       대기 시간의 상한
  * @param relayMaxDuration 릴레이 한 주기가 행을 발행하며 보낼 수 있는 시간. 행과 행 사이에서 확인하므로
