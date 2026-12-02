@@ -1,5 +1,7 @@
 package com.ceos24.cgv.domain.payment.service;
 
+import com.ceos24.cgv.domain.member.entity.Member;
+import com.ceos24.cgv.domain.notification.event.PaymentCompletedEvent;
 import com.ceos24.cgv.domain.order.entity.Order;
 import com.ceos24.cgv.domain.order.entity.OrderItem;
 import com.ceos24.cgv.domain.order.repository.OrderRepository;
@@ -36,6 +38,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -52,6 +55,7 @@ public class PaymentTransactionService {
     private final OrderRepository orderRepository;
     private final ReservationRepository reservationRepository;
     private final MenuStockRepository menuStockRepository;
+    private final ApplicationEventPublisher eventPublisher;
 
     @Transactional
     public PaymentPrepareResponse preparePayment(Long memberId, PaymentPrepareRequest request) {
@@ -242,8 +246,18 @@ public class PaymentTransactionService {
         LocalDateTime approvedAt = parseTossDateTime(tossResponse.approvedAt());
         payment.complete(tossResponse.paymentKey(), tossResponse.method(), approvedAt);
         paymentRepository.saveAndFlush(payment);
+        publishPaymentCompleted(payment);
 
         return new CompleteResult(false, PaymentResponse.from(payment));
+    }
+
+    /** 리스너는 커밋 이후에 실행되며, 트랜잭션이 롤백되면 실행되지 않는다. */
+    private void publishPaymentCompleted(Payment payment) {
+        Member member = payment.isReservationPayment()
+                ? payment.getReservation().getMember()
+                : payment.getOrder().getMember();
+        eventPublisher.publishEvent(new PaymentCompletedEvent(
+                payment.getId(), member.getId(), member.getEmail(), payment.getTotalAmount()));
     }
 
     @Transactional
