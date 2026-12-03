@@ -13,6 +13,7 @@
 .classpath
 .factorypath
 .gradle
+.gradle-local/
 .metadata
 .project
 .recommenders

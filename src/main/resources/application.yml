@@ -1,4 +1,16 @@
 spring:
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USERNAME:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
+    listener:
+      simple:
+        default-requeue-rejected: false
+        retry:
+          enabled: true
+          max-attempts: 3
+          initial-interval: 500ms
   datasource:
     url: jdbc:mysql://${DB_HOST:localhost}:3306/${DB_NAME}?allowPublicKeyRetrieval=true&useSSL=false&characterEncoding=UTF-8&serverTimezone=Asia/Seoul
     username: ${DB_USERNAME:root}
@@ -46,3 +58,8 @@ jwt:
 toss:
   secret-key: ${TOSS_SECRET_KEY}
   base-url: https://api.tosspayments.com
+
+notification:
+  transport: ${NOTIFICATION_TRANSPORT:async}
+  delay-ms: ${NOTIFICATION_DELAY_MS:0}
+  consumer-enabled: ${NOTIFICATION_CONSUMER_ENABLED:true}
