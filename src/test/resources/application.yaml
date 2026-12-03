@@ -15,7 +15,16 @@ spring:
         format_sql: true
 
 notification:
-  transport: async
+  # 테스트는 Redis 없이 돌 수 있도록 백그라운드 발행·소비를 끈다
+  relay:
+    enabled: false
+  stream:
+    key: test:payment:notification
+    group: mail
+  consumer:
+    enabled: false
+    max-attempts: 3
+    retry-delay-ms: 100
 
 jwt:
   secret: YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY3ODkw

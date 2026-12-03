@@ -1,18 +1,21 @@
 package com.ceos24.cgv.domain.notification;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.after;
-import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.reset;
-import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.ceos24.cgv.domain.member.Role;
 import com.ceos24.cgv.domain.member.entity.Member;
 import com.ceos24.cgv.domain.member.repository.MemberRepository;
-import com.ceos24.cgv.domain.notification.service.MailSender;
+import com.ceos24.cgv.domain.notification.entity.OutboxEvent;
+import com.ceos24.cgv.domain.notification.repository.OutboxEventRepository;
+import com.ceos24.cgv.domain.notification.stream.OutboxRelay;
+import com.ceos24.cgv.domain.notification.stream.PaymentNotificationPublisher;
 import com.ceos24.cgv.domain.order.entity.Order;
 import com.ceos24.cgv.domain.order.entity.OrderItem;
 import com.ceos24.cgv.domain.order.repository.OrderItemRepository;
@@ -30,23 +33,17 @@ import com.ceos24.cgv.domain.theater.entity.Theater;
 import com.ceos24.cgv.domain.theater.repository.TheaterRepository;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.Callable;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
-import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.support.TransactionTemplate;
 
-@SpringBootTest(properties = "notification.mail.delay-ms=3000")
-class PaymentNotificationTest {
+@SpringBootTest
+class PaymentOutboxTest {
 
     @Autowired
     private PaymentTransactionService paymentTransactionService;
@@ -75,11 +72,14 @@ class PaymentNotificationTest {
     @Autowired
     private PaymentRepository paymentRepository;
 
-    @MockitoSpyBean
-    private MailSender mailSender;
+    @Autowired
+    private OutboxEventRepository outboxEventRepository;
 
-    @MockitoSpyBean(name = "mailExecutor")
-    private ThreadPoolTaskExecutor mailExecutor;
+    @Autowired
+    private OutboxRelay relay;
+
+    @MockitoBean
+    private PaymentNotificationPublisher publisher;
 
     private Member member;
     private Store store;
@@ -101,6 +101,7 @@ class PaymentNotificationTest {
 
     @AfterEach
     void tearDown() {
+        outboxEventRepository.deleteAll();
         paymentRepository.deleteAll();
         orderItemRepository.deleteAll();
         orderRepository.deleteAll();
@@ -111,35 +112,22 @@ class PaymentNotificationTest {
     }
 
     @Test
-    @DisplayName("동기 발송과 비동기 발송의 응답 시간, 발송 완료 시간을 비교한다")
-    void compareSyncAndAsync() throws Exception {
-        measure("warmup");
+    @DisplayName("결제가 완료되면 outbox에 PENDING이 한 건 남고, 아직 발행하지 않는다")
+    void savePendingWithPayment() {
+        Payment payment = createPayment();
 
-        // 적용 전: 풀에 넘기지 않고 호출 스레드에서 바로 실행하도록 바꿔 동기 처리를 재현한다
-        doAnswer(invocation -> {
-                    Callable<?> task = invocation.getArgument(0);
-                    task.call();
-                    return CompletableFuture.completedFuture(null);
-                })
-                .when(mailExecutor)
-                .submit(any(Callable.class));
-        for (int i = 1; i <= 3; i++) {
-            Result sync = measure("sync-" + i);
-            assertThat(sync.mailThread()).doesNotStartWith("mail-");
-            assertThat(sync.responseMs()).isGreaterThanOrEqualTo(3000);
-        }
+        paymentTransactionService.completeApprovedPayment(approved(payment));
+        paymentTransactionService.completeApprovedPayment(approved(payment));
 
-        reset(mailExecutor);
-        for (int i = 1; i <= 3; i++) {
-            Result async = measure("async-" + i);
-            assertThat(async.mailThread()).startsWith("mail-");
-            assertThat(async.responseMs()).isLessThan(3000);
-        }
+        assertThat(outboxEventRepository.findAll())
+                .extracting(OutboxEvent::getPaymentId, OutboxEvent::getStatus)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple(payment.getId(), OutboxEvent.Status.PENDING));
+        verify(publisher, never()).publish(any());
     }
 
     @Test
-    @DisplayName("결제 트랜잭션이 롤백되면 메일을 보내지 않는다")
-    void noMailWhenRolledBack() {
+    @DisplayName("결제 트랜잭션이 롤백되면 outbox도 함께 롤백된다")
+    void rollbackTogether() {
         Payment payment = createPayment();
 
         transactionTemplate.executeWithoutResult(status -> {
@@ -147,47 +135,27 @@ class PaymentNotificationTest {
             status.setRollbackOnly();
         });
 
-        verify(mailSender, after(500).never()).sendPaymentCompleted(any());
+        assertThat(outboxEventRepository.count()).isZero();
+        assertThat(paymentRepository.findById(payment.getId()).orElseThrow().getStatus())
+                .isEqualTo(PaymentStatus.READY);
     }
 
     @Test
-    @DisplayName("메일 발송이 실패해도 결제는 완료 상태로 남는다")
-    void paymentStaysDoneWhenMailFails() {
-        doThrow(new IllegalStateException("메일 서버 장애 재현"))
-                .when(mailSender)
-                .sendPaymentCompleted(any());
+    @DisplayName("발행에 실패하면 PENDING으로 남고, 다음 시도에 성공하면 PUBLISHED가 된다")
+    void retryUntilPublished() {
         Payment payment = createPayment();
-
         paymentTransactionService.completeApprovedPayment(approved(payment));
+        doThrow(new IllegalStateException("Redis 장애 재현")).when(publisher).publish(any());
 
-        verify(mailSender, timeout(2000)).sendPaymentCompleted(any());
-        assertThat(paymentRepository.findById(payment.getId()).orElseThrow().getStatus())
-                .isEqualTo(PaymentStatus.DONE);
-    }
+        assertThatThrownBy(() -> relay.relay()).isInstanceOf(IllegalStateException.class);
+        assertThat(outboxEventRepository.findAll().get(0).getStatus()).isEqualTo(OutboxEvent.Status.PENDING);
 
-    private Result measure(String label) throws Exception {
-        CountDownLatch sent = new CountDownLatch(1);
-        AtomicReference<String> mailThread = new AtomicReference<>();
-        doAnswer(invocation -> {
-                    mailThread.set(Thread.currentThread().getName());
-                    invocation.callRealMethod();
-                    sent.countDown();
-                    return null;
-                })
-                .when(mailSender)
-                .sendPaymentCompleted(any());
-        Payment payment = createPayment();
+        doNothing().when(publisher).publish(any());
+        relay.relay();
+        relay.relay();
 
-        long start = System.nanoTime();
-        paymentTransactionService.completeApprovedPayment(approved(payment));
-        long responseMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-        assertThat(sent.await(10, TimeUnit.SECONDS)).isTrue();
-        long completedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-
-        System.out.printf(
-                "MEASURE %s responseMs=%d completedMs=%d thread=%s%n",
-                label, responseMs, completedMs, mailThread.get());
-        return new Result(responseMs, mailThread.get());
+        assertThat(outboxEventRepository.findAll().get(0).getStatus()).isEqualTo(OutboxEvent.Status.PUBLISHED);
+        verify(publisher, times(2)).publish(any());
     }
 
     private Payment createPayment() {
@@ -206,6 +174,4 @@ class PaymentNotificationTest {
                 payment.getTotalAmount(),
                 null);
     }
-
-    private record Result(long responseMs, String mailThread) {}
 }

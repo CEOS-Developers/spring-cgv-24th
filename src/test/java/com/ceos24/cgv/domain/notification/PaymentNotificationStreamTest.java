@@ -9,9 +9,12 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.ceos24.cgv.domain.notification.entity.NotificationHistory.Status;
+import com.ceos24.cgv.domain.notification.entity.OutboxEvent;
 import com.ceos24.cgv.domain.notification.event.PaymentCompletedEvent;
 import com.ceos24.cgv.domain.notification.repository.NotificationHistoryRepository;
+import com.ceos24.cgv.domain.notification.repository.OutboxEventRepository;
 import com.ceos24.cgv.domain.notification.service.MailSender;
+import com.ceos24.cgv.domain.notification.stream.OutboxRelay;
 import com.ceos24.cgv.domain.notification.stream.PaymentNotificationConsumer;
 import com.ceos24.cgv.domain.notification.stream.PaymentNotificationPublisher;
 import org.junit.jupiter.api.AfterEach;
@@ -28,7 +31,6 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 @EnabledIfEnvironmentVariable(named = "REDIS_TEST", matches = "true")
 @SpringBootTest(
         properties = {
-            "notification.transport=stream",
             "notification.stream.key=test:payment:notification",
             "notification.stream.group=mail",
             // 백그라운드 실행을 끄고 poll()을 직접 호출해 순서를 통제한다
@@ -43,6 +45,12 @@ class PaymentNotificationStreamTest {
 
     @Autowired
     private PaymentNotificationPublisher publisher;
+
+    @Autowired
+    private OutboxEventRepository outboxEventRepository;
+
+    @Autowired
+    private OutboxRelay relay;
 
     @Autowired
     private PaymentNotificationConsumer consumer;
@@ -61,6 +69,7 @@ class PaymentNotificationStreamTest {
     void clean() {
         redisTemplate.delete(KEY);
         historyRepository.deleteAll();
+        outboxEventRepository.deleteAll();
     }
 
     @Test
@@ -133,6 +142,19 @@ class PaymentNotificationStreamTest {
         log("gave up pending=%d streamSize=%d", pendingCount(), streamSize());
         verify(mailSender, times(3)).sendPaymentCompleted(any());
         assertThat(historyRepository.existsByPaymentIdAndStatus(30L, Status.FAILED))
+                .isTrue();
+        assertThat(pendingCount()).isZero();
+    }
+
+    @Test
+    @DisplayName("outbox의 알림이 Relay와 Stream을 거쳐 발송까지 이어진다")
+    void outboxToMail() {
+        outboxEventRepository.save(new OutboxEvent(40L, 1L, "stream@cgv.com", 7000L));
+
+        relay.relay();
+        consumer.poll();
+
+        assertThat(historyRepository.existsByPaymentIdAndStatus(40L, Status.SENT))
                 .isTrue();
         assertThat(pendingCount()).isZero();
     }

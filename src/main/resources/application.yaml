@@ -62,8 +62,9 @@ logging:
   slow-request-threshold-ms: 500
 
 notification:
-  # async: @Async로 바로 발송, stream: Redis Stream을 거쳐 발송
-  transport: ${NOTIFICATION_TRANSPORT:stream}
+  relay:
+    # false로 두면 outbox에 쌓기만 하고 Redis로 발행하지 않는다
+    enabled: ${NOTIFICATION_RELAY_ENABLED:true}
   stream:
     key: payment:notification
     group: mail
