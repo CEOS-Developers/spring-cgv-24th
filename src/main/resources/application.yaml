@@ -61,6 +61,19 @@ logging:
   # 이 시간(ms) 이상 걸린 요청은 warn + slow=true로 기록 (부하테스트 p95 측정 후 조정)
   slow-request-threshold-ms: 500
 
+notification:
+  relay:
+    # false로 두면 outbox에 쌓기만 하고 Redis로 발행하지 않는다
+    enabled: ${NOTIFICATION_RELAY_ENABLED:true}
+  stream:
+    key: payment:notification
+    group: mail
+  consumer:
+    # false로 두면 발행만 하고 소비하지 않는다 (Consumer 중지 실험용)
+    enabled: ${NOTIFICATION_CONSUMER_ENABLED:true}
+    max-attempts: 3
+    retry-delay-ms: 5000
+
 jwt:
   secret: ${JWT_SECRET}
   expiration-ms: 3600000

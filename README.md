@@ -1278,3 +1278,188 @@ CI를 켜기 전 로컬에서 `./gradlew test`를 실행해 보니 테스트가 
 - 가장 확실한 결과는 DB 접근이 사라진 것임. 응답 시간은 개선됐지만 회차 간 편차가 크고, 영화가 10건뿐이라 DB 조회 자체가 가벼워 개선폭이 작음.
 - Caffeine과 비교: Caffeine은 앱 메모리 안이라 네트워크 왕복이 없고 단순하지만 서버가 여러 대면 서버마다 캐시가 따로임. Redis는 왕복과 운영 대상이 늘고 장애 폴백이 필요하지만 여러 서버가 캐시와 무효화를 공유함. 단일 서버에는 Caffeine이 더 맞고, Redis는 서버 증설을 가정하고 도전하는 차원에서 선택함.
 - 한계: Redis가 죽으면 요청마다 타임아웃(500ms)만큼 느려짐(차단 장치 미구현). 캐시가 hit 하는 경우만 측정함.
+
+# 8주차 README
+
+## 1. 비동기 처리 조사
+
+### 1-1. 동기/비동기, 블로킹/논블로킹
+
+- **동기/비동기**는 결과를 누가 챙기는가의 차이임. 동기는 호출한 쪽이 결과(완료)를 직접 확인하고 이어서 처리함. 비동기는 맡기고 넘어가며 완료는 콜백, 이벤트, Future 등으로 전달받음.
+- **블로킹/논블로킹**은 호출한 쪽의 제어권 문제임. 블로킹은 호출이 끝날 때까지 스레드가 멈춰 있고, 논블로킹은 바로 제어권을 돌려받음.
+
+| 조합 | 동작 | 예시 |
+|---|---|---|
+| 동기 + 블로킹 | 결과가 올 때까지 멈춰서 기다림 | JDBC 쿼리, `RestClient` 호출(토스 승인) |
+| 동기 + 논블로킹 | 바로 돌아오지만 끝났는지 직접 반복 확인함 | `Future.isDone()`을 반복 확인하는 폴링 |
+| 비동기 + 블로킹 | 작업은 맡겼는데 결과를 기다리며 멈춤 | `@Async`가 반환한 `CompletableFuture`에 바로 `get()` 호출 |
+| 비동기 + 논블로킹 | 맡기고 다른 일을 하다가 완료되면 콜백이 실행됨 | `CompletableFuture.thenAccept()`, Node.js I/O |
+
+### 1-2. `@Async` 동작과 Self-Invocation
+
+- `@EnableAsync`를 켜면 `@Async`가 있는 빈은 프록시로 감싸짐. 프록시가 호출을 가로채 메서드 실행을 `Executor`에 넘기고, 호출한 스레드는 바로 돌아옴.
+- 반환 타입은 `void`나 `Future` 계열(`CompletableFuture`)을 씀. `void`는 예외가 호출한 쪽에 전달되지 않아 `AsyncUncaughtExceptionHandler`에서 처리해야 하고, `CompletableFuture`는 예외가 Future에 담김.
+- **Self-Invocation**: 같은 클래스 안에서 `this.method()`로 부르면 프록시를 거치지 않아 `@Async`가 무시되고 같은 스레드에서 동기로 실행됨. `@Transactional`과 같은 원인임.
+- 해결 방법
+  - 비동기 메서드를 다른 빈으로 분리 (가장 단순해서 이번에 사용)
+  - 자기 자신을 `@Lazy`로 주입받아 프록시를 통해 호출
+  - `AopContext.currentProxy()` 사용 (`exposeProxy` 설정 필요)
+  - 프록시 없이 `Executor`에 직접 작업을 제출
+
+### 1-3. 스레드 풀 설정
+
+- `ThreadPoolTaskExecutor`는 작업이 들어오면 다음 순서로 처리함.
+  1. 스레드가 `CorePoolSize`보다 적으면 새로 만듦
+  2. core가 모두 바쁘면 `QueueCapacity`만큼 큐에 쌓음
+  3. **큐가 가득 차야** `MaxPoolSize`까지 스레드를 늘림
+  4. 그것도 가득 차면 거절 정책(`RejectedExecutionHandler`)이 실행됨
+- 그래서 큐가 무제한(기본값)이면 `MaxPoolSize`는 의미가 없음.
+- 스레드를 늘릴 때 고려할 점
+  - CPU 작업은 코어 수 근처가 한계이고, I/O 대기가 긴 작업은 더 늘릴 여지가 있음
+  - 스레드마다 메모리를 쓰고 컨텍스트 스위칭 비용이 생김
+  - 비동기 작업이 DB를 쓰면 커넥션 풀(Hikari 10개)을 API 요청과 나눠 씀
+  - 외부 서버(메일 등)의 동시 요청 제한
+
+## 2. `@Async` 적용: 결제 완료 알림
+
+> 이후 Redis Stream과 Outbox를 구현하면서 `@Async` 코드(`AsyncConfig`, `PaymentNotificationListener`, `PaymentNotificationTest`)는 지움. 이 장은 지우기 전의 구현과 측정 기록이며, 코드는 커밋 `8bb22e3`에서 볼 수 있음.
+
+### 2-1. 대상 선정
+
+- 결제 승인 후 보내는 **알림 메일**을 비동기로 분리함. 기존에는 알림 기능이 없어서 이번에 추가함.
+- 구분 기준은 "응답하기 전에 끝나지 않으면 사용자가 받는 결과가 틀려지는가"로 잡음.
+
+| 응답 전에 완료 | 응답 후에 처리해도 됨 |
+|---|---|
+| 결제 금액 검증, 토스 승인, 결제 상태 `DONE` 저장, 예매 확정 | 결제 완료 알림 메일 |
+
+- 메일은 늦게 가거나 실패해도 결제와 예매 데이터가 틀려지지 않음.
+- 실제 메일 서버는 붙이지 않고 `MailSender`에서 `Thread.sleep` 3초 후 로그를 남기는 방식으로 재현함. 회원 이메일은 이벤트에 담아 두었고 발송부만 대체함.
+
+### 2-2. 구현
+
+- `PaymentTransactionService.completeApprovedPayment`에서 `PaymentCompletedEvent`를 발행하고, 리스너가 `@TransactionalEventListener(AFTER_COMMIT)` + `@Async`로 받음.
+  - `AFTER_COMMIT`: 결제 트랜잭션이 롤백되면 메일이 나가지 않음.
+  - `@Async`: 메일 전용 스레드에서 실행됨.
+  - 엔티티를 다른 스레드로 넘기면 지연 로딩 문제가 생길 수 있어 필요한 값만 담은 record를 넘김.
+- 스레드 풀(`AsyncConfig`): Core 2, Max 4, Queue 100. 로컬 실험용 초기값이고 부하 측정으로 정한 값은 아님.
+  - 거절 정책: 결제는 이미 커밋됐으므로 요청을 실패시키지 않고 `error` 로그만 남김. **이 경우 알림은 사라짐.**
+  - `TaskDecorator`로 MDC를 복사해 비동기 스레드 로그에도 `traceId`가 남도록 함(6주차에 남긴 문제). HTTP 요청으로는 확인하지 않음.
+  - 종료 시 남은 작업을 최대 10초 기다림.
+- 예외 처리: 리스너가 `void`라 예외가 결제 요청으로 전달되지 않음. `AsyncUncaughtExceptionHandler`가 `async_task_failed` 로그를 남김. 재시도는 없어서 이 방식에서는 실패한 메일이 다시 가지 않음.
+
+### 2-3. 적용 전후 비교
+
+- `PaymentNotificationTest`에서 `completeApprovedPayment`를 직접 호출해 3회씩 측정함. "적용 전"은 풀이 작업을 호출 스레드에서 바로 실행하도록 바꿔 재현함.
+
+| | 응답 시간 | 메일 발송 완료 시간 |
+|---|---|---|
+| 적용 전 (동기) | 3014, 3014, 3016ms | 3014, 3014, 3016ms |
+| 적용 후 (비동기) | 7, 8, 9ms | 3013, 3014, 3015ms |
+
+```text
+MEASURE sync-1 responseMs=3014 completedMs=3014 thread=Test worker
+MEASURE async-1 responseMs=7 completedMs=3013 thread=mail-1
+```
+
+- 응답 시간은 줄었지만 **작업 완료 시간은 같음.** 비동기는 작업을 빠르게 하는 것이 아니라 사용자가 기다리지 않게 하는 것임.
+- 함께 확인한 것: 롤백하면 메일이 나가지 않음, 메일 발송이 실패해도 결제는 `DONE`으로 남음.
+- 한계: H2에서 서비스 메서드를 직접 호출한 값이라 HTTP 처리와 토스 API 호출 시간은 빠져 있음.
+
+## 3. 메시징 시스템: Redis Stream
+
+`@Async`는 작업이 서버 메모리 큐에만 있어서 서버가 꺼지거나 실패하면 알림이 사라짐. 이를 개선하려고 메시징 시스템을 적용함.
+
+### 3-1. 선택 이유
+
+- 7주차에 캐시용 Redis를 이미 쓰고 있어 새로 운영할 대상이 늘지 않음.
+- RabbitMQ와 Kafka는 별도 서버를 띄워야 함. Kafka의 장점(대용량 처리, 파티션, 긴 보관)은 결제 알림 한 종류에는 과하다고 판단함.
+- Redis 안에서의 비교
+
+| 기준 | Pub/Sub | List | Stream |
+|---|---|---|---|
+| Consumer가 꺼진 동안의 메시지 | 사라짐 | 남음 | 남음 |
+| 처리 중 실패 | 다시 받을 수 없음 | `BRPOP`으로 꺼내면 사라짐 | ACK 전까지 미처리 목록에 남음 |
+| 여러 Consumer가 나눠 처리 | 불가 | 가능 | 가능 (Consumer Group) |
+
+- 꺼져 있던 동안의 메시지와 실패한 메시지를 남겨야 해서 Stream을 선택함. List도 직접 만들면 가능하지만 확인 응답, 회수, 전달 횟수 관리를 따로 구현해야 함.
+
+### 3-2. 흐름
+
+```text
+[한 트랜잭션] 결제 DONE + outbox_event(PENDING) 저장 → 커밋
+→ Relay → Publisher(XADD) → Stream payment:notification → outbox_event를 PUBLISHED로 변경
+→ Consumer(group mail, XREADGROUP) → 중복 확인 → 메일 발송
+→ notification_history에 SENT 저장 → XACK
+```
+
+- Producer: `OutboxRelay`가 1초 간격으로 `PENDING`을 읽어 `PaymentNotificationPublisher`로 `paymentId`, `memberId`, `email`, `amount`를 발행함(4-3). 결제 요청 스레드는 Redis를 호출하지 않음.
+- Consumer(`PaymentNotificationConsumer`): 전용 스레드 하나가 1초 간격으로 미처리 메시지를 먼저 보고 새 메시지를 최대 10개 읽음. `@Scheduled` 스레드를 같이 쓰면 메일 지연이 예매 만료 같은 다른 작업을 막을 수 있어 분리함.
+- 테스트에서는 Relay와 Consumer의 자동 실행을 끄고 `relay()`, `poll()`을 직접 호출함.
+- Redis는 7주차에 저장을 끄고 있었는데, 메시지가 남아야 해서 `docker-compose.yml`에서 AOF를 켬.
+
+### 3-3. Consumer 중지 후 재실행
+
+- 백그라운드 소비를 끄고(`notification.consumer.enabled=false`) 3건을 발행한 뒤 `poll()`을 직접 호출함. 앱 프로세스를 껐다 켠 것이 아니라 테스트에서 재현한 것임.
+
+| 시점 | Stream 메시지 | 발송 기록 | 미처리 |
+|---|---|---|---|
+| 발행 직후 (Consumer 중지) | 3 | 0 | - |
+| Consumer 실행 후 | 3 | 3 | 0 |
+
+- 중지 중에 발행한 메시지가 남아 있다가 모두 처리됨. ACK해도 Stream의 원본은 남음.
+
+## 4. 안정적인 비동기 처리
+
+실험은 `PaymentNotificationStreamTest`에서 실제 Redis 컨테이너로 진행함. 시간을 줄이려고 재시도 간격과 메일 지연은 100ms로 설정함(앱 설정은 5초, 3초). CI에는 Redis가 없어 `REDIS_TEST=true`일 때만 실행됨.
+
+```bash
+REDIS_TEST=true ./gradlew test --tests 'com.ceos24.cgv.domain.notification.*'
+```
+
+### 4-1. 중복 처리 방지
+
+- 문제: Consumer가 메일을 보내고 ACK 전에 실패하면 같은 메시지가 다시 전달되어 사용자가 메일을 여러 번 받을 수 있음.
+- 개선: 발송 전에 `notification_history`에서 같은 `paymentId`의 `SENT`를 확인하고, 있으면 보내지 않고 ACK만 함. `paymentId`에는 유니크 제약을 걸어 결제당 기록이 한 건만 남게 함.
+- 확인: 같은 `paymentId` 메시지를 3번 발행 → **메일 1번, 기록 1건**, 미처리 0건.
+
+### 4-2. Consumer 예외: 재시도와 실패 기록
+
+- 성공해야 ACK함. 실패한 메시지는 미처리 목록에 남고, 5초가 지나면 `XCLAIM`으로 다시 가져와 처리함.
+- 총 3번 실패하면 `FAILED`로 기록하고 ACK해서 무한 재시도를 막음.
+
+| 실험 | 결과 |
+|---|---|
+| 한 번 실패 후 성공 | 실패 직후 미처리 1건 → 재시도 성공(`SENT`), 미처리 0건 |
+| 계속 실패 | 3번 시도 후 `FAILED` 기록, 미처리 0건, 원본 메시지는 남음 |
+
+### 4-3. 롤백과 발행 실패: Transactional Outbox
+
+- 처음에는 결제 커밋 후(`AFTER_COMMIT`) 바로 `XADD`를 호출함. 롤백된 결제는 발행되지 않지만, **커밋 직후 발행에 실패하거나 서버가 죽으면 결제는 `DONE`인데 알림이 사라지고** 로그 말고는 기록이 남지 않았음.
+- DB와 Redis는 한 트랜잭션으로 묶을 수 없어서, "보내야 할 알림"을 결제와 같은 트랜잭션으로 DB에 먼저 저장하고 별도 작업이 발행하도록 바꿈.
+  - `PaymentTransactionService.completeApprovedPayment`에서 `outbox_event`를 직접 저장함. `async` 경로를 지워서 이벤트를 거칠 이유가 없어졌고, 한 메서드에서 흐름이 보임.
+  - `OutboxRelay`: 전용 스레드에서 오래된 `PENDING`부터 발행하고, 성공한 뒤에만 `PUBLISHED`로 바꿈.
+  - `PaymentNotificationPublisher`: 예외를 잡지 않고 던져서 해당 행이 `PENDING`으로 남게 함.
+
+| 상황 | 결과 | 확인 |
+|---|---|---|
+| 결제 완료 | 결제와 함께 `PENDING` 1건 저장 (승인 처리를 두 번 호출해도 1건) | `PaymentOutboxTest` |
+| 결제 트랜잭션 롤백 | outbox도 롤백, 결제는 `READY` | `PaymentOutboxTest` |
+| 발행 실패 | `PENDING` 유지 → 다음 시도에 `PUBLISHED` | `PaymentOutboxTest` (Publisher를 가짜로 바꿔 재현) |
+| outbox → Relay → Stream → Consumer | `SENT` 기록, 미처리 0건 | `PaymentNotificationStreamTest` (실제 Redis) |
+
+- `XADD` 성공 후 `PUBLISHED`로 바꾸기 전에 서버가 죽으면 같은 메시지가 다시 발행됨. Outbox는 "최소 한 번" 전달이라 4-1의 중복 방지가 함께 필요함.
+
+### 4-4. 남은 한계
+
+- 중복 확인이 "조회 후 발송"이라 Consumer가 하나일 때를 전제로 함. 서버를 여러 대 띄우면 동시에 확인을 통과할 수 있음(Consumer 이름도 고정).
+- 메일 발송과 `SENT` 저장 사이에 서버가 죽으면 다시 보낼 수 있음.
+- 하나씩 3초라 처리량은 분당 약 20건이 상한임(설정값으로 계산, 측정하지 않음).
+- `FAILED` 알림을 다시 보내는 기능이 없음.
+- Relay는 서버 한 대를 전제로 함. 여러 대면 같은 `PENDING`을 동시에 발행할 수 있음.
+- Relay는 순서대로 발행하다 실패하면 멈춤. 특정 행만 계속 실패하면 뒤의 알림도 나가지 못함.
+- `PUBLISHED`가 된 outbox 행을 정리하지 않아 이메일과 함께 계속 쌓임.
+- 실제 Redis를 끊었다가 복구하는 상황은 확인하지 않음.
+- Stream 길이 제한이 없고 이메일이 메시지에 남음.
+- AOF를 켰지만 Redis 재시작 후 메시지가 남는지는 확인하지 않음. 기본 설정에서는 마지막 약 1초가 유실될 수 있음.
+- 결제 API부터 이어지는 전체 흐름은 앱을 띄워 확인하지 않음.

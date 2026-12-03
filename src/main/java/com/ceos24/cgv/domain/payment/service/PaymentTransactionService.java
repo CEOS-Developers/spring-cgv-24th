@@ -1,5 +1,8 @@
 package com.ceos24.cgv.domain.payment.service;
 
+import com.ceos24.cgv.domain.member.entity.Member;
+import com.ceos24.cgv.domain.notification.entity.OutboxEvent;
+import com.ceos24.cgv.domain.notification.repository.OutboxEventRepository;
 import com.ceos24.cgv.domain.order.entity.Order;
 import com.ceos24.cgv.domain.order.entity.OrderItem;
 import com.ceos24.cgv.domain.order.repository.OrderRepository;
@@ -52,6 +55,7 @@ public class PaymentTransactionService {
     private final OrderRepository orderRepository;
     private final ReservationRepository reservationRepository;
     private final MenuStockRepository menuStockRepository;
+    private final OutboxEventRepository outboxEventRepository;
 
     @Transactional
     public PaymentPrepareResponse preparePayment(Long memberId, PaymentPrepareRequest request) {
@@ -242,8 +246,18 @@ public class PaymentTransactionService {
         LocalDateTime approvedAt = parseTossDateTime(tossResponse.approvedAt());
         payment.complete(tossResponse.paymentKey(), tossResponse.method(), approvedAt);
         paymentRepository.saveAndFlush(payment);
+        saveNotificationOutbox(payment);
 
         return new CompleteResult(false, PaymentResponse.from(payment));
+    }
+
+    /** 결제와 같은 트랜잭션에 저장되므로 함께 커밋되거나 함께 롤백된다. */
+    private void saveNotificationOutbox(Payment payment) {
+        Member member = payment.isReservationPayment()
+                ? payment.getReservation().getMember()
+                : payment.getOrder().getMember();
+        outboxEventRepository.save(
+                new OutboxEvent(payment.getId(), member.getId(), member.getEmail(), payment.getTotalAmount()));
     }
 
     @Transactional
