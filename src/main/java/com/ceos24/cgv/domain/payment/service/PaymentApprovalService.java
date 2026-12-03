@@ -5,6 +5,7 @@ import com.ceos24.cgv.domain.payment.dto.request.PaymentConfirmRequest;
 import com.ceos24.cgv.domain.payment.dto.response.TossConfirmResponse;
 import com.ceos24.cgv.domain.payment.exception.PaymentErrorCode;
 import com.ceos24.cgv.domain.payment.exception.PaymentException;
+import com.ceos24.cgv.domain.notification.NotificationDispatcher;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -19,6 +20,7 @@ public class PaymentApprovalService {
 
     private final PaymentTransactionService paymentTransactionService;
     private final TossPaymentClient tossPaymentClient;
+    private final NotificationDispatcher notificationDispatcher;
 
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public TossConfirmResponse confirm(Long userId, PaymentConfirmRequest request) {
@@ -42,7 +44,9 @@ public class PaymentApprovalService {
             throw new PaymentException(PaymentErrorCode.PAYMENT_APPROVAL_UNRESOLVED);
         }
 
-        return paymentTransactionService.completeApproval(request, response);
+        TossConfirmResponse approved = paymentTransactionService.completeApproval(request, response);
+        notificationDispatcher.dispatch(request.orderId());
+        return approved;
     }
 
     //복구 메서드 추가
@@ -62,7 +66,9 @@ public class PaymentApprovalService {
         }
 
         if ("DONE".equals(response.status())) {
-            return paymentTransactionService.completeApproval(request, response);
+            TossConfirmResponse approved = paymentTransactionService.completeApproval(request, response);
+            notificationDispatcher.dispatch(request.orderId());
+            return approved;
         }
         if ("ABORTED".equals(response.status())
                 || "EXPIRED".equals(response.status())) {

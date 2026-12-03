@@ -1657,3 +1657,180 @@ Compose 설정 문법은 실험용 환경 값으로 확인했다. Prometheus의 
 이번에는 서비스 단위 테스트와 Compose 설정 검사, 로컬 API·SQL 실험을 수행했다. 호스트에서 실행한 전체 테스트는 DB 연결 설정이 없어 `contextLoads()`가 실패했지만, 실험용 MySQL과 같은 Docker 네트워크에서 `DB_HOST=db`로 다시 실행한 `./gradlew test --no-daemon`은 **27개 테스트가 모두 통과**했다. 실제 동시 취소의 락 순서, 캐시의 다중 인스턴스 무효화, 여러 번 반복한 부하 측정은 후속 검증 과제다.
 
 </details>
+
+# 8주차
+
+<details>
+<summary><strong>1. 동기·비동기와 블로킹·논블로킹</strong></summary>
+
+### ① 두 기준은 서로 다른 질문이다
+
+**동기/비동기**는 호출자가 작업 결과를 언제 받아 다음 흐름에 반영하는지를 뜻한다. 동기 흐름은 결과가 나와야 다음 단계로 진행하고, 비동기 흐름은 작업을 맡긴 뒤 다른 일을 진행하다가 결과를 나중에 받는다. **블로킹/논블로킹**은 대기 중인 스레드를 멈추게 하는지를 뜻한다. 호출이 비동기라도 실제 작업을 맡은 스레드에서 블로킹 I/O를 실행할 수 있다.
+
+| 조합 | 동작 | 예시 |
+| --- | --- | --- |
+| 동기 + 블로킹 | 호출자가 결과를 기다리고 스레드도 멈춘다. | 응답을 받을 때까지 기다리는 일반적인 HTTP 호출 |
+| 동기 + 논블로킹 | 스레드는 다른 일을 할 수 있지만, 결과를 확인한 다음 단계로 진행한다. | 논블로킹 소켓 상태를 반복 확인하는 흐름 |
+| 비동기 + 블로킹 | 호출자는 먼저 돌아가지만 작업 스레드는 I/O를 기다린다. | `@Async` 작업 안의 블로킹 HTTP 호출 또는 `Thread.sleep()` |
+| 비동기 + 논블로킹 | 작업 결과를 나중에 처리하고 대기 중 스레드도 점유하지 않는다. | 논블로킹 I/O와 완료 콜백 |
+
+### ② `@Async`와 Self-Invocation
+
+`@EnableAsync`를 켜면 Spring은 `@Async` 메서드에 대한 프록시를 적용한다. **다른 Spring 빈이 프록시를 통해 메서드를 호출할 때** 프록시가 작업을 `TaskExecutor`에 제출하고 호출자는 먼저 돌아온다. 같은 클래스에서 `this.asyncMethod()`로 호출하면 프록시를 통과하지 않아 메서드가 현재 스레드에서 동기 실행되는 Self-Invocation 문제가 생긴다. 이번에는 `PaymentApprovalService → AsyncNotificationDispatcher → AsyncNotificationWorker`로 빈을 분리했다. [Spring 작업 실행 문서](https://docs.spring.io/spring-framework/reference/integration/scheduling.html)
+
+`@Async`의 `void` 메서드에서 예외가 발생해도 이미 반환된 HTTP 호출자에게 그 예외를 다시 전달할 수 없다. `Future`나 `CompletableFuture`를 반환한다면 결과를 기다리거나 완료 콜백에서 실패를 처리할 수 있다. 여기서는 `AsyncNotificationWorker`가 이벤트 ID와 예외를 로그에 남긴다. 알림 작업 제출 자체가 스레드 풀 포화로 거부되는 경우에는 호출 경로에서 예외가 날 수 있다.
+
+### ③ 알림 전용 스레드 풀
+
+| 설정 | 값 | 의미 |
+| --- | ---: | --- |
+| `CorePoolSize` | 2 | 평상시 작업을 처리할 기본 스레드 수 |
+| `MaxPoolSize` | 4 | 큐가 가득 찼을 때 늘릴 수 있는 최대 스레드 수 |
+| `QueueCapacity` | 50 | 실행 전 대기할 작업 수 |
+
+이 설정에서는 기본 스레드가 바쁘면 작업이 먼저 큐에 쌓이고, **큐가 가득 차야** 최대 스레드 수까지 늘어난다. 모두 사용 중이면 `AbortPolicy`가 새 작업을 거부한다. 스레드를 크게 늘리기 전에 작업이 CPU를 쓰는지 I/O를 기다리는지, DB 연결 풀과 컨테이너 메모리가 충분한지, 큐 대기와 거부가 얼마나 발생하는지 측정해야 한다. 기존 EC2 배포에서도 메모리 부족을 겪었으므로 로컬에서 선택한 숫자를 운영 서버에 그대로 확대하지 않는다.
+
+</details>
+
+<details>
+<summary><strong>2. 결제 승인 후 예매 확인 알림 비동기화</strong></summary>
+
+### ① 어떤 작업을 분리했는가
+
+기존 `PaymentApprovalService.confirm()`은 결제 가능 상태를 DB에서 확인하고, 토스 승인 API를 호출한 다음, `PaymentTransactionService.completeApproval()`로 결제 상태를 `DONE`, 예매 상태를 `CONFIRMED`로 바꾼다. 결제 성공 응답 전에 이 두 상태가 확정되어야 사용자가 예매를 조회했을 때 일관된 결과를 본다. 반면 **예매 확인 알림 기록**은 결제 결과를 바꾸지 않는 후속 작업이므로 응답 전에 완료될 필요가 없다.
+
+현재 `User`에는 이메일 주소가 없다. 실제 이메일·문자 발송을 가장해 성공으로 표시하지 않고 `reservation_notifications` 테이블에 알림 작업 완료 기록을 남겼다. 이 테이블의 `event_id`, `order_id`, `completed_at`은 어떤 주문의 알림이 언제 처리됐는지 확인하는 데 사용한다.
+
+| 단계 | 응답 전에 완료해야 하는가 | 이유 |
+| --- | --- | --- |
+| 주문·금액·소유자 검증과 토스 승인 | 예 | 결제 성공 여부를 결정한다. |
+| 결제 `DONE` 및 예매 `CONFIRMED` 저장 | 예 | 응답과 DB 상태가 일치해야 한다. |
+| 예매 확인 알림 기록 | 아니요 | 알림 실패가 이미 끝난 결제를 되돌려서는 안 된다. |
+
+### ② 코드에서 이어지는 흐름
+
+`PaymentTransactionService.completeApproval()`의 트랜잭션이 반환된 다음 `PaymentApprovalService`가 `NotificationDispatcher.dispatch(orderId)`를 호출한다. `NOTIFICATION_TRANSPORT=async`가 기본값일 때 `AsyncNotificationDispatcher`가 별도 빈 `AsyncNotificationWorker.deliver()`를 호출한다. 이 메서드에 `@Async("notificationExecutor")`가 붙어 있어 알림 저장은 전용 스레드에서 실행된다. 토스 조회로 승인을 복구하는 `recoverApproval()` 경로에서도 실제 `DONE`을 저장한 경우에만 알림을 요청한다. 이미 승인된 결제 재요청은 기존 결과를 돌려주고 알림을 다시 요청하지 않는다.
+
+지연을 재현하고 싶으면 `NOTIFICATION_DELAY_MS`를 설정할 수 있다. 기본값은 0이며, 지정한 지연은 `NotificationWriter`에서 알림 저장 전에 발생한다. 이 지연은 실습용이다.
+
+### ③ 적용 전후 시간 비교
+
+`NotificationAsyncTimingTest`에서는 알림 저장을 흉내 낸 작업에 **500ms 지연**을 넣고, 같은 작업의 동기 호출과 프록시를 통한 `@Async` 호출을 비교했다.
+
+| 측정 항목 | 결과 | 해석 |
+| --- | ---: | --- |
+| 동기 알림 호출 반환 | 505ms | 호출자가 지연 작업이 끝날 때까지 기다렸다. |
+| 비동기 알림 호출 반환 | 8ms | 작업을 풀에 제출한 뒤 먼저 반환했다. |
+| 비동기 알림 완료까지 | 533ms | 실제 알림 작업은 응답 이후에도 계속됐다. |
+
+테스트 출력은 다음과 같다.
+
+```text
+TIMING syncResponseMs=505 asyncResponseMs=8 asyncCompletionMs=533
+```
+
+근거는 테스트 실행 시 생성되는 `build/test-results/test/TEST-com.ceos24.cgv.domain.notification.NotificationAsyncTimingTest.xml`이다. **이는 실제 HTTP 왕복이나 토스 API 호출 시간 측정이 아니다.** 비동기화는 알림 작업을 기다리는 시간을 응답 경로에서 제외하지만, 알림 완료 시간을 단축하지는 않는다. `void` 비동기 작업에서 예외가 나면 `AsyncNotificationWorker`가 이벤트 ID와 스택 트레이스를 로그에 남긴다. 현재 `async` 모드에는 자동 재시도가 없으므로 재시도가 필요한 운영 작업은 다음 절의 메시지 큐 방식이 더 적합하다.
+
+</details>
+
+<details>
+<summary><strong>3. RabbitMQ Producer와 Consumer</strong></summary>
+
+### ① 기술 선택
+
+이번 후속 작업은 주문별 알림을 하나씩 처리하고, Consumer가 잠시 멈춰도 작업을 큐에 보관해야 한다. RabbitMQ는 교환기·큐·라우팅 키로 이 흐름을 표현하고 ack와 dead-letter 큐를 사용할 수 있어 선택했다. Redis Stream도 소비자 그룹과 pending 목록으로 구현할 수 있지만 미처리 메시지 회수 흐름을 직접 설계해야 한다. Kafka는 여러 소비자가 같은 이벤트 스트림을 독립적으로 읽거나 큰 처리량이 필요할 때 강점이 있지만, 이 서비스의 단일 알림 작업 큐에는 브로커 운영 구성이 더 크다.
+
+| 구성 | 이번 구현 |
+| --- | --- |
+| Producer | `RabbitNotificationDispatcher`가 결제 확정 후 `orderId` 문자열을 발행한다. |
+| Exchange / routing key | `reservation.events` / `reservation.confirmed` |
+| 작업 큐 | `reservation.confirmed.notification` |
+| Consumer | `RabbitNotificationConsumer`의 `@RabbitListener`가 메시지를 받는다. |
+| 실패 큐 | `reservation.confirmed.notification.dead` |
+
+Compose에는 RabbitMQ 관리 이미지를 추가하고, 앱은 RabbitMQ가 healthy 상태가 된 뒤 시작하도록 했다. 작업 큐와 실패 큐는 durable, 발행 메시지는 persistent로 설정했다. **큐의 내구성과 메시지 저장은 Consumer의 정확히 한 번 처리까지 보장하지 않으므로** 중복 처리 방지는 별도로 구현했다. [RabbitMQ 큐 문서](https://www.rabbitmq.com/docs/queues)
+
+### ② 발행 이후 완료까지
+
+```text
+Toss 승인 성공
+  → PaymentTransactionService: 결제 DONE + 예매 CONFIRMED 커밋
+  → RabbitNotificationDispatcher: reservation.events에 orderId 발행
+  → reservation.confirmed.notification 큐 대기
+  → RabbitNotificationConsumer: eventId 확인 후 알림 DB 저장
+  → 리스너 정상 종료 → ack
+```
+
+`NOTIFICATION_TRANSPORT=rabbit`일 때만 RabbitMQ 구현이 활성화된다. 로컬에서 앱을 직접 실행할 때 기본값은 `async`이고, Compose에서는 `rabbit`로 설정한다. 두 경로가 같은 알림을 동시에 처리하지 않도록 `NotificationDispatcher` 구현을 설정값으로 선택한다. Consumer가 중지되거나 느리면 메시지는 큐에서 대기하며, 앱의 `@Async` 스레드 풀에만 작업을 보관할 때와 달리 앱 재시작 뒤에도 처리할 수 있다.
+
+### ③ Consumer 중지·재시작 실험
+
+먼저 Consumer를 켜 앱을 한 번 시작해 큐를 선언했다. 그 뒤 앱 컨테이너를 중지하고 RabbitMQ 관리 API에서 시험용 `demo-order-duplicate-1`을 `reservation.events` 교환기에 routing key `reservation.confirmed`로 **두 번** 발행했다. Consumer가 없는 동안 RabbitMQ에서 `consumers=0`, `Ready=2`를 확인했다. 앱을 다시 실행하자 `consumers=1`, `Ready=0`이 됐다.
+
+```text
+앱 중지 후 발행: ready=2 total=2 consumers=0
+앱 재시작 후:   ready=0 total=0 consumers=1
+```
+
+로컬에서 재현하려면 Git에 올리지 않는 `.env`에 `DB_NAME`, `DB_USERNAME`, `MYSQL_PASSWORD`, `MYSQL_ROOT_PASSWORD`, 유효한 Base64 `JWT_SECRET`, `TOSS_SECRET_KEY`를 설정한 뒤 `docker compose up -d --build`로 시작한다. 처음에는 Consumer를 켜 큐 선언을 확인한다. 그다음 `NOTIFICATION_CONSUMER_ENABLED=false`로 앱을 재생성하고 메시지를 발행한다. `true`로 다시 재생성하면 대기 건수가 줄어든다. RabbitMQ 관리 화면은 로컬 `http://localhost:15672`이며 Compose 기본 설정에서는 `guest/guest`를 사용한다.
+
+실측 실험은 **앱 컨테이너 자체를 중지**해 Consumer를 0개로 만들고 관리 API로 메시지를 발행했다. 이 메시지는 실제 결제 승인 API의 Producer를 거치지 않은 시험 데이터다. Producer 코드는 결제 승인 및 복구 흐름에 연결돼 있지만, 토스를 통한 실결제 요청의 발행 시간은 이번 실험에서 측정하지 않았다.
+
+</details>
+
+<details>
+<summary><strong>4. 중복 처리·예외·DB와 메시지의 정합성</strong></summary>
+
+### ① 같은 메시지가 두 번 전달된다면
+
+재전달을 그대로 처리하면 동일 예매의 알림이 두 번 저장되거나, 나중에 문자 발송을 붙였을 때 사용자가 두 통을 받을 수 있다. `NotificationEvent.confirmed(orderId)`는 동일 주문에 항상 같은 `orderId:CONFIRMED` 이벤트 ID를 만든다. `NotificationWriter`는 이미 기록된 ID를 건너뛰고, `reservation_notifications.event_id`에는 DB 고유 제약을 둔다. **두 Consumer가 동시에 사전 조회를 통과할 수 있으므로** 조회만으로 중복을 막았다고 보지 않는다. 고유 제약 위반이 발생하면 Consumer는 실제로 그 이벤트가 이미 저장됐는지 다시 확인한 후에만 중복으로 인정한다.
+
+위 실험의 두 메시지를 모두 소비한 뒤 MySQL에서 확인한 최종 결과는 다음과 같다.
+
+```text
+event_id                           count
+demo-order-duplicate-1:CONFIRMED   1
+```
+
+`ReservationNotificationRepositoryTest`에서도 동일한 이벤트를 두 번 저장했을 때 두 번째 저장은 DB 고유 제약 위반이고 최종 건수는 1건임을 확인했다. 이는 **알림 기록의 중복 방지**다. 실제 문자·메일 발송을 붙이면 외부 발송의 중복까지 막을 별도 발송 상태 또는 외부 서비스의 멱등성 키가 필요하다.
+
+### ② Consumer 작업 중 예외가 난다면
+
+리스너 작업이 정상 종료되지 않으면 ack되지 않는다. 이번 설정은 최대 **3회 시도**한 뒤 재큐잉을 끄고 메시지를 dead-letter 큐로 보낸다. 계속 실패하는 메시지가 메인 큐에서 무한 반복되지 않게 하고, 실패 큐에서 원인을 확인한 뒤 수정·재처리할 수 있게 했다. [Spring AMQP 오류 처리 문서](https://docs.spring.io/spring-amqp/reference/amqp/receiving-messages/async-annotation-driven/error-handling.html)
+
+실제로 `order_id` 컬럼의 64자 제한을 넘는 **70자 시험 메시지**를 발행했다. DB 저장 예외가 발생했고 최종 큐 상태는 다음과 같았다.
+
+```text
+mainReady=0 deadReady=1
+```
+
+`RabbitNotificationConsumerTest`는 중복 키 예외와 일반 예외를 구분해 일반 예외는 리스너 바깥으로 전파하는지 확인한다. `@Async` 모드에서는 실패를 로그에 남길 뿐 자동 재시도하지 않는다. 알림 처리 실패가 이미 커밋된 결제 상태를 롤백시키지는 않는다.
+
+### ③ DB 트랜잭션과 메시지 발행 사이의 간격
+
+현재 `completeApproval()`은 DB 트랜잭션으로 결제와 예매를 확정하고 반환한다. **그 직후** `RabbitNotificationDispatcher`가 메시지를 발행한다. DB 커밋 직후 브로커 연결이 끊기면 결제는 성공했지만 메시지는 누락될 수 있다. 발행 예외가 요청 경로로 올라오면 사용자는 실패 응답을 받아 재요청할 수도 있으므로 상태 조회와 승인 복구를 고려해야 한다. 반대로 메시지를 DB 커밋 전에 보내면 트랜잭션이 롤백됐는데 Consumer가 알림을 처리할 수 있다.
+
+이번 필수 개선으로는 중복 처리를 구현했다. DB와 브로커 사이의 원자성 문제까지 해결하는 **Transactional Outbox**는 선택 과제로 남겼다. 적용한다면 결제 확정과 outbox 이벤트 저장을 같은 DB 트랜잭션에 넣고, 별도 발행자가 미발행 이벤트를 RabbitMQ에 보낸 뒤 성공을 기록해야 한다. 발행 확인과 DB의 발행 완료 표시 사이에서도 재발행이 가능하므로 Consumer의 이벤트 ID 중복 방지는 계속 필요하다.
+
+### ④ 검증 범위
+
+임시 H2 DB를 사용한 전체 Gradle 테스트는 **33개 통과, 실패 0개**였다. 결제 승인 테스트는 완료 저장 뒤 알림 요청이 호출되는 순서와 이미 승인된 결제의 재요청에서 알림을 다시 요청하지 않는 것도 확인한다. RabbitMQ의 대기·재시작·실패 큐 결과는 별도 로컬 RabbitMQ·MySQL 컨테이너에서 직접 확인했다. 응답 시간 수치는 서비스 호출 테스트이며, 실제 토스 결제를 포함한 HTTP 지연 시간과 운영 부하는 측정하지 않았다.
+
+</details>
+
+<details>
+<summary><strong>💡 미션 후 새롭게 알게 된 점과 남은 작업</strong></summary>
+
+### ① 비동기는 작업 완료 시간을 줄이는 방법이 아니다
+
+500ms 알림 작업을 비동기로 옮겼을 때 호출자는 8ms 만에 돌아왔지만, 실제 작업은 533ms 뒤 완료됐다. 사용자 응답과 후속 작업의 완료 시점을 분리한 것이다. 따라서 성공 응답에 꼭 필요한 결제 확정까지 비동기로 옮기면 오히려 사용자가 결제 결과를 알 수 없게 된다.
+
+### ② 큐는 대기 작업을 보존하지만 중복은 막지 않는다
+
+Consumer가 중지된 동안 두 메시지가 대기하고, 다시 시작하자 모두 전달됐다. 이 과정에서 같은 이벤트도 두 번 들어올 수 있으므로 DB의 `event_id` 고유 제약으로 최종 1건을 보장했다. 실패 메시지도 사라지지 않고 별도 큐에 남는 것을 확인했다.
+
+### ③ 결제 커밋과 발행 성공은 별개의 사건이다
+
+메시지를 큐에 넣는다고 해서 결제 DB와 브로커가 하나의 트랜잭션이 되지는 않는다. 현재 구조에서 커밋 직후 발행 실패는 여전히 알림 누락을 만들 수 있다. 다음 개선에서는 Outbox를 적용하고, 발행 실패 후 재시도와 중복 발행까지 함께 검증해야 한다. 또한 실제 외부 알림 수단을 붙일 때는 수신 정보, 발송 상태, 외부 서비스의 실패 복구를 별도로 설계해야 한다.
+
+</details>

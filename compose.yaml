@@ -10,8 +10,14 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       TOSS_SECRET_KEY: ${TOSS_SECRET_KEY:?Set TOSS_SECRET_KEY in .env}
+      NOTIFICATION_TRANSPORT: rabbit
+      NOTIFICATION_CONSUMER_ENABLED: ${NOTIFICATION_CONSUMER_ENABLED:-true}
+      NOTIFICATION_DELAY_MS: ${NOTIFICATION_DELAY_MS:-0}
+      RABBITMQ_HOST: rabbitmq
     depends_on:
       db:
+        condition: service_healthy
+      rabbitmq:
         condition: service_healthy
     restart: unless-stopped
 
@@ -30,6 +36,20 @@ services:
       timeout: 5s
       retries: 10
       start_period: 30s
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4.1-management
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 
   prometheus:
@@ -59,5 +79,6 @@ services:
 
 volumes:
   mysql_data:
+  rabbitmq_data:
   prometheus_data:
   grafana_data:
