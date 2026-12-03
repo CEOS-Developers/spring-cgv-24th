@@ -1322,6 +1322,8 @@ CI를 켜기 전 로컬에서 `./gradlew test`를 실행해 보니 테스트가 
 
 ## 2. `@Async` 적용: 결제 완료 알림
 
+> 이후 Redis Stream과 Outbox를 구현하면서 `@Async` 코드(`AsyncConfig`, `PaymentNotificationListener`, `PaymentNotificationTest`)는 지움. 이 장은 지우기 전의 구현과 측정 기록이며, 코드는 커밋 `8bb22e3`에서 볼 수 있음.
+
 ### 2-1. 대상 선정
 
 - 결제 승인 후 보내는 **알림 메일**을 비동기로 분리함. 기존에는 알림 기능이 없어서 이번에 추가함.
@@ -1385,14 +1387,15 @@ MEASURE async-1 responseMs=7 completedMs=3013 thread=mail-1
 ### 3-2. 흐름
 
 ```text
-결제 커밋 → Publisher(XADD) → Stream payment:notification
-         → Consumer(group mail, XREADGROUP) → 중복 확인 → 메일 발송
-         → notification_history에 SENT 저장 → XACK
+[한 트랜잭션] 결제 DONE + outbox_event(PENDING) 저장 → 커밋
+→ Relay → Publisher(XADD) → Stream payment:notification → outbox_event를 PUBLISHED로 변경
+→ Consumer(group mail, XREADGROUP) → 중복 확인 → 메일 발송
+→ notification_history에 SENT 저장 → XACK
 ```
 
-- Producer(`PaymentNotificationPublisher`): 커밋 후 `paymentId`, `memberId`, `email`, `amount`를 발행함. 요청 스레드에서 실행됨.
+- Producer: `OutboxRelay`가 1초 간격으로 `PENDING`을 읽어 `PaymentNotificationPublisher`로 `paymentId`, `memberId`, `email`, `amount`를 발행함(4-3). 결제 요청 스레드는 Redis를 호출하지 않음.
 - Consumer(`PaymentNotificationConsumer`): 전용 스레드 하나가 1초 간격으로 미처리 메시지를 먼저 보고 새 메시지를 최대 10개 읽음. `@Scheduled` 스레드를 같이 쓰면 메일 지연이 예매 만료 같은 다른 작업을 막을 수 있어 분리함.
-- `notification.transport` 값(`stream`/`async`)으로 두 방식을 바꿀 수 있음. 앱 기본값은 `stream`, 테스트 기본값은 `async`임.
+- 테스트에서는 Relay와 Consumer의 자동 실행을 끄고 `relay()`, `poll()`을 직접 호출함.
 - Redis는 7주차에 저장을 끄고 있었는데, 메시지가 남아야 해서 `docker-compose.yml`에서 AOF를 켬.
 
 ### 3-3. Consumer 중지 후 재실행
@@ -1411,7 +1414,7 @@ MEASURE async-1 responseMs=7 completedMs=3013 thread=mail-1
 실험은 `PaymentNotificationStreamTest`에서 실제 Redis 컨테이너로 진행함. 시간을 줄이려고 재시도 간격과 메일 지연은 100ms로 설정함(앱 설정은 5초, 3초). CI에는 Redis가 없어 `REDIS_TEST=true`일 때만 실행됨.
 
 ```bash
-REDIS_TEST=true ./gradlew test --tests '*PaymentNotification*'
+REDIS_TEST=true ./gradlew test --tests 'com.ceos24.cgv.domain.notification.*'
 ```
 
 ### 4-1. 중복 처리 방지
@@ -1430,11 +1433,22 @@ REDIS_TEST=true ./gradlew test --tests '*PaymentNotification*'
 | 한 번 실패 후 성공 | 실패 직후 미처리 1건 → 재시도 성공(`SENT`), 미처리 0건 |
 | 계속 실패 | 3번 시도 후 `FAILED` 기록, 미처리 0건, 원본 메시지는 남음 |
 
-### 4-3. 롤백과 발행 실패
+### 4-3. 롤백과 발행 실패: Transactional Outbox
 
-- **DB 트랜잭션 롤백**: `AFTER_COMMIT`이라 메시지가 발행되지 않음. 없는 결제에 대한 알림은 나가지 않음.
-- **커밋 직후 발행 실패**: 결제는 `DONE`인데 알림만 사라짐. `notification_publish_failed` 로그만 남고 자동으로 다시 보내지 않음. Redis를 끊고 재현하지는 않았고 코드 흐름으로 분석함.
-- 이번 알림은 유실되어도 결제·예매 데이터에는 영향이 없다고 보고 Transactional Outbox는 적용하지 않음. 알림이 유일한 예매 티켓처럼 반드시 전달돼야 한다면, 결제와 같은 트랜잭션에 보낼 메시지를 저장하고 별도 작업이 발행하는 Outbox가 필요함.
+- 처음에는 결제 커밋 후(`AFTER_COMMIT`) 바로 `XADD`를 호출함. 롤백된 결제는 발행되지 않지만, **커밋 직후 발행에 실패하거나 서버가 죽으면 결제는 `DONE`인데 알림이 사라지고** 로그 말고는 기록이 남지 않았음.
+- DB와 Redis는 한 트랜잭션으로 묶을 수 없어서, "보내야 할 알림"을 결제와 같은 트랜잭션으로 DB에 먼저 저장하고 별도 작업이 발행하도록 바꿈.
+  - `PaymentTransactionService.completeApprovedPayment`에서 `outbox_event`를 직접 저장함. `async` 경로를 지워서 이벤트를 거칠 이유가 없어졌고, 한 메서드에서 흐름이 보임.
+  - `OutboxRelay`: 전용 스레드에서 오래된 `PENDING`부터 발행하고, 성공한 뒤에만 `PUBLISHED`로 바꿈.
+  - `PaymentNotificationPublisher`: 예외를 잡지 않고 던져서 해당 행이 `PENDING`으로 남게 함.
+
+| 상황 | 결과 | 확인 |
+|---|---|---|
+| 결제 완료 | 결제와 함께 `PENDING` 1건 저장 (승인 처리를 두 번 호출해도 1건) | `PaymentOutboxTest` |
+| 결제 트랜잭션 롤백 | outbox도 롤백, 결제는 `READY` | `PaymentOutboxTest` |
+| 발행 실패 | `PENDING` 유지 → 다음 시도에 `PUBLISHED` | `PaymentOutboxTest` (Publisher를 가짜로 바꿔 재현) |
+| outbox → Relay → Stream → Consumer | `SENT` 기록, 미처리 0건 | `PaymentNotificationStreamTest` (실제 Redis) |
+
+- `XADD` 성공 후 `PUBLISHED`로 바꾸기 전에 서버가 죽으면 같은 메시지가 다시 발행됨. Outbox는 "최소 한 번" 전달이라 4-1의 중복 방지가 함께 필요함.
 
 ### 4-4. 남은 한계
 
@@ -1442,6 +1456,10 @@ REDIS_TEST=true ./gradlew test --tests '*PaymentNotification*'
 - 메일 발송과 `SENT` 저장 사이에 서버가 죽으면 다시 보낼 수 있음.
 - 하나씩 3초라 처리량은 분당 약 20건이 상한임(설정값으로 계산, 측정하지 않음).
 - `FAILED` 알림을 다시 보내는 기능이 없음.
+- Relay는 서버 한 대를 전제로 함. 여러 대면 같은 `PENDING`을 동시에 발행할 수 있음.
+- Relay는 순서대로 발행하다 실패하면 멈춤. 특정 행만 계속 실패하면 뒤의 알림도 나가지 못함.
+- `PUBLISHED`가 된 outbox 행을 정리하지 않아 이메일과 함께 계속 쌓임.
+- 실제 Redis를 끊었다가 복구하는 상황은 확인하지 않음.
 - Stream 길이 제한이 없고 이메일이 메시지에 남음.
 - AOF를 켰지만 Redis 재시작 후 메시지가 남는지는 확인하지 않음. 기본 설정에서는 마지막 약 1초가 유실될 수 있음.
 - 결제 API부터 이어지는 전체 흐름은 앱을 띄워 확인하지 않음.
